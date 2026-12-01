@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pe_builder
+
 from qt_commander import artifacts
 
 
@@ -326,3 +328,93 @@ def test_listing_reports_absent_source_fields_as_none(tmp_path):
     entries = artifacts.listing(tmp_path / "artifacts")
     assert entries[0]["version"] is None
     assert entries[0]["commit"] is None
+
+
+def _pe_build(tmp_path, imports=("QT5QUICKWIDGETSD.DLL",)):
+    """A build tree whose injection library really is a PE with imports."""
+    build = tmp_path / "build"
+    injector = build / "src" / "qtc-inject.exe"
+    library = build / "src" / "qt_commander_inject.dll"
+    injector.parent.mkdir(parents=True, exist_ok=True)
+    injector.write_bytes(b"MZ")
+    pe_builder.write(library, list(imports))
+    return build
+
+
+def _qt_kit(tmp_path, files):
+    bin_dir = tmp_path / "qt" / "bin"
+    for name, imports in files.items():
+        pe_builder.write(bin_dir / name, list(imports))
+    return bin_dir
+
+
+def _install_with_kit(tmp_path, build, qt_bin):
+    return artifacts.install_from_build(
+        build,
+        os_name="windows",
+        arch="x64",
+        compiler="msvc",
+        compiler_version="19.44.35207",
+        qt_version="5.15.2",
+        qt_debug=True,
+        build_type="Debug",
+        root=tmp_path / "artifacts",
+        qt_bin=qt_bin,
+    )
+
+
+def test_install_from_build_bundles_the_qt_runtime(tmp_path):
+    """An artifact must load on a target that does not deploy QuickWidgets."""
+    build = _pe_build(tmp_path)
+    qt_bin = _qt_kit(tmp_path, {
+        "Qt5QuickWidgetsd.dll": ["QT5CORED.DLL"],
+        "Qt5Cored.dll": ["KERNEL32.dll"],
+    })
+
+    installed = _install_with_kit(tmp_path, build, qt_bin)
+
+    lib_dir = installed["artifact_dir"] / "lib"
+    assert (lib_dir / "Qt5QuickWidgetsd.dll").is_file()
+    assert (lib_dir / "Qt5Cored.dll").is_file()
+    manifest = json.loads(installed["manifest"].read_text())
+    assert manifest["dependencies"]["bundled"] == [
+        "Qt5Cored.dll", "Qt5QuickWidgetsd.dll"
+    ]
+    assert manifest["dependencies"]["unresolved"] == []
+
+
+def test_bundling_leaves_windows_modules_alone(tmp_path):
+    build = _pe_build(tmp_path, imports=("KERNEL32.dll", "QT5CORED.DLL"))
+    qt_bin = _qt_kit(tmp_path, {"Qt5Cored.dll": []})
+
+    installed = _install_with_kit(tmp_path, build, qt_bin)
+
+    assert installed["dependencies"]["bundled"] == ["Qt5Cored.dll"]
+    assert not (installed["artifact_dir"] / "lib" / "kernel32.dll").exists()
+
+
+def test_install_from_build_without_a_kit_records_no_dependencies(tmp_path):
+    """Linux and hand-built artifacts keep their previous manifest shape."""
+    installed = artifacts.install_from_build(
+        _pe_build(tmp_path),
+        os_name="windows",
+        arch="x64",
+        compiler="msvc",
+        compiler_version="19.44.35207",
+        qt_version="5.15.2",
+        qt_debug=True,
+        build_type="Debug",
+        root=tmp_path / "artifacts",
+    )
+    manifest = json.loads(installed["manifest"].read_text())
+    assert "dependencies" not in manifest
+    assert installed["dependencies"]["bundled"] == []
+
+
+def test_bundling_reports_a_dependency_the_kit_cannot_supply(tmp_path):
+    build = _pe_build(tmp_path, imports=("QT5CORED.DLL", "VENDOR_HELPER.dll"))
+    qt_bin = _qt_kit(tmp_path, {"Qt5Cored.dll": []})
+
+    installed = _install_with_kit(tmp_path, build, qt_bin)
+
+    assert installed["dependencies"]["unresolved"] == ["vendor_helper.dll"]

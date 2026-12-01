@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pe_builder
+
 from qt_commander import artifacts
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -69,6 +71,47 @@ def test_package_script_writes_github_output(tmp_path):
     assert all(name.startswith("windows-x64/") for name in names), names
     assert ("windows-x64/msvc-19.44/qt-5.15.2-release/bin/qtc-inject.exe"
             in names)
+
+
+def _fake_pe_build(tmp_path: Path) -> Path:
+    """A build tree whose library imports the Qt runtime."""
+    build = tmp_path / "build"
+    injector = build / "src/qtc-inject.exe"
+    injector.parent.mkdir(parents=True, exist_ok=True)
+    injector.write_bytes(b"MZ")
+    pe_builder.write(build / "src/qt_commander_inject.dll",
+                     ["QT5QUICKWIDGETSD.DLL"])
+    return build
+
+
+def test_package_script_stages_the_qt_runtime(tmp_path):
+    build = _fake_pe_build(tmp_path)
+    qt_bin = tmp_path / "qt" / "bin"
+    pe_builder.write(qt_bin / "Qt5QuickWidgetsd.dll", ["QT5CORED.DLL"])
+    pe_builder.write(qt_bin / "Qt5Cored.dll", [])
+    root = tmp_path / "artifacts"
+
+    completed = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            "--build-dir", str(build),
+            "--os", "windows",
+            "--qt-version", "5.15.2",
+            "--toolchain", "msvc",
+            "--compiler-version", "19.44.35207",
+            "--build-type", "Debug",
+            "--qt-debug",
+            "--root", str(root),
+            "--qt-bin", str(qt_bin),
+            "--json",
+        ],
+        cwd=str(ROOT), capture_output=True, text=True, check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    lib_dir = root / "windows-x64/msvc-19.44/qt-5.15.2-debug/lib"
+    assert (lib_dir / "Qt5QuickWidgetsd.dll").is_file()
+    assert (lib_dir / "Qt5Cored.dll").is_file()
 
 
 def test_package_script_fails_without_binaries(tmp_path):

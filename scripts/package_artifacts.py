@@ -10,7 +10,12 @@ archive, and available to anyone who builds the runtime by hand:
 
     python scripts/package_artifacts.py \\
         --build-dir build/release --qt-version 5.15.2 \\
-        --toolchain msvc --build-type Release
+        --toolchain msvc --build-type Release \\
+        --qt-bin C:/Qt/5.15.2/msvc2019_64/bin
+
+Pass ``--qt-bin`` for a Windows artifact: the Qt runtime the injection library
+links is copied next to it, so the artifact loads on a target that does not
+deploy every Qt module it uses.
 
 The resulting directory matches what ``qt_attach(mode="injection")`` expects:
 ``artifacts/<os>-<arch>/<compiler>-<major.minor>/qt-<version>-<debug|release>/``
@@ -64,6 +69,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--qt-release", dest="qt_debug", action="store_false",
                         help="the runtime links the release Qt (default)")
     parser.add_argument("--arch", default="x64", help="target architecture slug")
+    parser.add_argument("--qt-bin", default=None, type=Path,
+                        help="Qt kit bin directory; its Qt runtime is copied "
+                             "next to the injection library so the artifact "
+                             "does not depend on the target's deployment "
+                             "(Windows only)")
     parser.add_argument("--os", dest="os_name", default=None,
                         help="target OS slug (default: this host)")
     parser.add_argument("--root", default=None, type=Path,
@@ -77,6 +87,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def resolve_qt_bin(explicit: Path | None) -> Path | None:
+    """Return the Qt kit ``bin`` whose runtime should be staged, if any.
+
+    ``install-qt-action`` exports ``QT_ROOT_DIR`` for the kit it just set up, so
+    a CI packaging run picks the right one without repeating the path.  An
+    artifact with no Qt runtime staged is still valid -- it just depends on the
+    target deploying every module the injection library links.
+    """
+    if explicit is not None:
+        return explicit if explicit.is_dir() else None
+    root = os.environ.get("QT_ROOT_DIR")
+    if not root:
+        return None
+    candidate = Path(root) / "bin"
+    return candidate if candidate.is_dir() else None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     build = args.build_dir.resolve()
@@ -84,6 +111,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: build dir not found: {build}", file=sys.stderr)
         return 1
     os_name = args.os_name or artifacts.os_slug()
+    qt_bin = resolve_qt_bin(args.qt_bin)
+    if qt_bin is not None and os_name == "windows":
+        print(f"note: staging the Qt runtime from {qt_bin}", file=sys.stderr)
+    elif os_name == "windows":
+        print(
+            "warning: no Qt kit bin found (pass --qt-bin or set QT_ROOT_DIR); "
+            "the artifact will only load on targets that deploy every Qt "
+            "module the injection library links",
+            file=sys.stderr,
+        )
     compiler_version = args.compiler_version or artifacts.compiler_version(
         args.toolchain, args.compiler
     )
@@ -106,6 +143,7 @@ def main(argv: list[str] | None = None) -> int:
         qt_debug=qt_debug,
         build_type=args.build_type,
         root=args.root,
+        qt_bin=qt_bin,
     )
     if installed["manifest"] is None:
         print(
@@ -122,6 +160,12 @@ def main(argv: list[str] | None = None) -> int:
         "library": str(installed["library"]),
         "compiler_version": compiler_version,
         "source": installed.get("source"),
+        "bundled_dependencies": (installed.get("dependencies") or {}).get(
+            "bundled", []
+        ),
+        "unresolved_dependencies": (installed.get("dependencies") or {}).get(
+            "unresolved", []
+        ),
     }
     root = args.root or artifacts.default_root()
     relative = installed["artifact_dir"].relative_to(root)

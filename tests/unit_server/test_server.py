@@ -500,3 +500,103 @@ async def test_build_for_pid_refuses_unknown_flavour(monkeypatch):
     result = await server.qt_build(for_pid=1234)
     assert result["error"]["code"] == "E_INVALID_ARGUMENT"
     assert "build_type" in result["error"]["message"]
+
+
+def _attach_without_dependencies(tmp_path, monkeypatch, *, loaded_known):
+    """Wire qt_attach up to an artifact whose Qt runtime is missing."""
+    monkeypatch.setenv("QT_COMMANDER_RENDEZVOUS", str(tmp_path))
+    monkeypatch.setattr(server, "_live_descriptors", _no_live_descriptors)
+    artifact_dir = tmp_path / "artifact"
+    server.artifacts.write_manifest(
+        artifact_dir,
+        os_name="windows",
+        arch="x64",
+        compiler="msvc",
+        compiler_version="19.44.35207",
+        qt_version="5.15.2",
+        qt_debug=True,
+        build_type="Debug",
+        injector="bin/qtc-inject.exe",
+        library="lib/qt_commander_inject.dll",
+    )
+    library = artifact_dir / "lib" / "qt_commander_inject.dll"
+    library.parent.mkdir(parents=True, exist_ok=True)
+    library.write_bytes(b"MZ")
+    monkeypatch.setattr(
+        server.inject, "default_dll_path", lambda pid, artifact_dir=None: library
+    )
+    monkeypatch.setattr(
+        server.inject, "default_injector_path",
+        lambda pid, artifact_dir=None: None,
+    )
+    monkeypatch.setattr(
+        server.target, "target_info",
+        lambda pid=None, descriptor=None: {
+            "pid": pid,
+            "os": "windows",
+            "arch": "x64",
+            "qt_major": 5,
+            "qt_version": "5.15.2",
+            "debug": True,
+            "toolchain": "msvc",
+            "loaded_injector": {"loaded": False},
+            "expected_artifact": {"directory": str(artifact_dir)},
+        },
+    )
+    monkeypatch.setattr(
+        server, "_dependency_preflight",
+        lambda lib, pid: {
+            "library": str(lib),
+            "missing": ["qt5quickwidgetsd.dll"],
+            "resolved": {},
+            "checked": [],
+            "loaded_known": loaded_known,
+        },
+    )
+    return library
+
+
+@pytest.mark.asyncio
+async def test_attach_stops_before_injecting_when_dependencies_are_missing(
+    tmp_path, monkeypatch
+):
+    """The remote load cannot fail gracefully, so refuse it up front."""
+    _attach_without_dependencies(tmp_path, monkeypatch, loaded_known=True)
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        server.inject, "inject_library", lambda *args, **kwargs: calls.append(args)
+    )
+
+    result = await server.qt_attach(pid=1234, mode="injection")
+
+    assert calls == [], "a doomed injection must not reach the native injector"
+    error = result["error"]
+    assert error["code"] == "E_INJECTION_MISSING_DEPENDENCY"
+    assert error["reason"] == "missing_dependency"
+    assert error["details"]["missing"] == ["qt5quickwidgetsd.dll"]
+    assert "qt5quickwidgetsd.dll" in error["message"]
+    assert "qt_build" in error["hint"]
+
+
+@pytest.mark.asyncio
+async def test_failed_load_leads_with_the_unresolvable_dependencies(
+    tmp_path, monkeypatch
+):
+    """Without a trustworthy loaded-module set, only explain, never block."""
+    _attach_without_dependencies(tmp_path, monkeypatch, loaded_known=False)
+
+    def fake_inject(*args, **kwargs):
+        raise server.inject.InjectionError(
+            "E_INJECTION_FAILED",
+            "target LoadLibraryExW returned NULL: Win32 error 126",
+        )
+
+    monkeypatch.setattr(server.inject, "inject_library", fake_inject)
+
+    result = await server.qt_attach(pid=1234, mode="injection")
+
+    error = result["error"]
+    assert error["code"] == "E_INJECTION_FAILED"
+    assert error["reason"] == "missing_dependency"
+    assert "qt5quickwidgetsd.dll" in error["hint"]
+    assert error["details"]["missing"] == ["qt5quickwidgetsd.dll"]

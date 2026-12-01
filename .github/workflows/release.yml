@@ -119,6 +119,23 @@ jobs:
           --qt-release
           --archive-dir dist/assets
           --github-output
+      # A released artifact that links Qt but does not stage it only loads on
+      # targets that happen to deploy every module it uses.
+      - name: Verify the artifact ships the Qt runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $lib = Get-ChildItem artifacts -Recurse -Directory |
+            Where-Object {
+              $_.Name -eq 'lib' -and
+              (Test-Path (Join-Path $_.FullName 'qt_commander_inject.dll'))
+            } | Select-Object -First 1
+          if (-not $lib) { throw 'no artifact lib directory found' }
+          $core = Get-ChildItem $lib.FullName -Filter 'Qt*Core*.dll'
+          if (-not $core) {
+            throw "artifact does not bundle the Qt runtime: $($lib.FullName)"
+          }
+          "$($core.Name) staged next to the injection library"
       - uses: actions/upload-artifact@v4
         with:
           name: artifact-${{ matrix.os }}-qt${{ matrix.qt }}

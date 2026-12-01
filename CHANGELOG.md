@@ -12,6 +12,51 @@ a heading here always matches a tag after the release.
 Before 0.9.0 the project was installed from source only; the `v0.x` git tags
 below are pre-PyPI milestones and are kept for history.
 
+## [Unreleased]
+
+### Fixed
+
+- Injection failed with a bare `target LoadLibraryW returned NULL` on any Qt
+  target that does not itself deploy every Qt module the injection library
+  links — most commonly `Qt5QuickWidgetsd.dll`, which `qt_commander_inject`
+  imports for its QML support but a widgets-only or Qt Quick application never
+  loads. The artifact shipped no Qt runtime, and the injector used
+  `CreateRemoteThread` + `LoadLibraryW(full path)`, which resolves the
+  library's own imports against the *target's* search path, never the
+  library's directory. The reporter's data: rebuilding the artifact did not
+  help, and copying `Qt5QuickWidgetsd.dll` next to the target did.
+- `qt_build`/`scripts/package_artifacts.py` now stage the injection library's
+  Qt runtime into the artifact's `lib/` directory (walks the PE import graph
+  and copies what the Qt kit's `bin` can supply), and the injector loads the
+  library with `LoadLibraryExW(..., LOAD_WITH_ALTERED_SEARCH_PATH)` so those
+  files resolve from the library's own directory. Nothing is written into the
+  target's deployment and nothing depends on the target's `PATH`. The staged
+  set is recorded in `manifest.json` under `dependencies`.
+- `CreateRemoteThread` only passes one argument, so `LoadLibraryExW` cannot be
+  used as the thread entry point directly (three arguments: a garbage `hFile`/
+  `dwFlags` on x64, an unbalanced stack on x86). The injector now writes a
+  small machine-code stub into the target that performs the call and stores
+  both the returned `HMODULE` and `GetLastError()` in a shared result block,
+  so a load failure names its cause (`126` module not found, `127` entry point
+  not found, `193` architecture mismatch, `1114` `DllMain` failed) instead of
+  being opaque.
+- New `E_INJECTION_MISSING_DEPENDENCY` (reason `missing_dependency`): before
+  creating a remote thread, the host resolves the library's import graph
+  against the artifact, the target's already-loaded modules and the normal
+  Windows search path, and refuses to inject when a dependency cannot be
+  satisfied, listing the files in `details.missing`. When the target's loaded
+  modules cannot be read, the check only annotates a later failure rather than
+  blocking it.
+- The MSVC debug CRT is deliberately *not* redistributed; a target that does
+  not already provide it is reported by the same preflight instead of failing
+  silently, and `qt_build` lists it in `manifest.dependencies.unresolved`.
+- Windows now reports an injector/target bitness mismatch explicitly (a 64-bit
+  injector cannot drive a 32-bit target) instead of failing inside the target.
+- Covered by `tests/unit_server/test_pe.py`,
+  `tests/unit_server/test_dependencies.py` (synthetic PE images, so they run on
+  every platform), the bundling cases in `test_artifacts.py`/`test_packaging.py`
+  and the two attach-failure cases in `test_server.py`.
+
 ## [0.10.1] — 2026-11-19
 
 ### Fixed

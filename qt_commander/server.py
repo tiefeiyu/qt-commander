@@ -31,7 +31,7 @@ from fastmcp.server.middleware import Middleware  # noqa: E402
 from fastmcp.tools import ToolResult  # noqa: E402
 from fastmcp.utilities.types import Image  # noqa: E402
 
-from . import artifacts, inject, launch as launcher, ops, target
+from . import artifacts, dependencies, inject, launch as launcher, ops, target
 from .client import ClientClosed, ClientTimeout, RpcClient, RpcError
 from .environment import detect_qt_environments, detect_toolchains
 from .errors import ErrorCode
@@ -344,6 +344,22 @@ def _artifact_brief(library: Path) -> dict[str, Any]:
     }
 
 
+def _dependency_preflight(library: Path, pid: int) -> dict[str, Any] | None:
+    """Resolve the library's dependencies as the target process will see them.
+
+    Returns ``None`` when the check cannot be made (other platforms, or a
+    broken probe).  A diagnostic must never be the reason an attach fails, so
+    even a malformed PE image degrades to "no report" here and the injection
+    itself still runs.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        return dependencies.preflight(library, pid)
+    except Exception:  # noqa: BLE001 - best effort, must not break attach
+        return None
+
+
 def _attach_failure(
     code: str,
     reason: str,
@@ -487,6 +503,27 @@ async def _inject_target(pid: int,
         status_path.unlink(missing_ok=True)
     except OSError:
         pass
+    preflight = await asyncio.to_thread(_dependency_preflight, dll, pid)
+    if preflight and preflight.get("loaded_known"):
+        missing = list(preflight.get("missing") or [])
+        if missing:
+            result = _attach_failure(
+                ErrorCode.INJECTION_MISSING_DEPENDENCY.value,
+                "missing_dependency",
+                "the injection library needs DLLs the target process cannot "
+                "load: " + ", ".join(missing),
+                target_info=info,
+                artifact=_artifact_brief(dll),
+                loaded=loaded,
+                expected=expected,
+                hint=(
+                    "run qt_build(for_pid=<pid>) so the artifact ships the Qt "
+                    "runtime next to the library, or copy those files into "
+                    f"{Path(dll).parent}"
+                ),
+            )
+            result["error"].setdefault("details", {})["missing"] = missing
+            return result
     try:
         await asyncio.to_thread(inject.inject_library, pid, dll,
                                 artifact_dir=artifact_dir,
@@ -495,18 +532,37 @@ async def _inject_target(pid: int,
         reason = ("permission_denied"
                   if exc.code == ErrorCode.PERMISSION.value
                   else "injection_failed")
-        return _attach_failure(
+        missing = (
+            []
+            if exc.code == ErrorCode.PERMISSION.value
+            else list((preflight or {}).get("missing") or [])
+        )
+        hint = (
+            "qtc-inject could not load the library; check process "
+            "permissions (elevation, ptrace scope) and that the artifact "
+            "matches the target architecture"
+        )
+        if missing:
+            # The load failed in the target and the host-side check already
+            # knows which files are unobtainable: lead with that instead of
+            # the permission/architecture guesswork.
+            hint = (
+                "the target process cannot resolve: " + ", ".join(missing)
+                + "; run qt_build(for_pid=<pid>), or copy those files into "
+                f"{Path(dll).parent}"
+            )
+            reason = "missing_dependency"
+        result = _attach_failure(
             exc.code, reason, str(exc),
             target_info=info,
             artifact=_artifact_brief(dll),
             loaded=loaded,
             expected=expected,
-            hint=(
-                "qtc-inject could not load the library; check process "
-                "permissions (elevation, ptrace scope) and that the artifact "
-                "matches the target architecture"
-            ),
+            hint=hint,
         )
+        if missing:
+            result["error"].setdefault("details", {})["missing"] = missing
+        return result
     path = await _await_descriptor_for_pid(pid, status_path=status_path)
     if path is not None:
         return path
@@ -841,6 +897,7 @@ class _BuildPlan:
     compiler_version: str | None
     qt_version: str
     qt_debug: bool
+    qt_bin: Path | None
     build_type: str
     timeout_s: int
 
@@ -982,10 +1039,14 @@ def _collect_artifacts(plan: _BuildPlan, output: str) -> dict[str, Any]:
         qt_version=plan.qt_version,
         qt_debug=plan.qt_debug,
         build_type=plan.build_type,
+        qt_bin=plan.qt_bin,
     )
     injector = installed["injector"]
     library = installed["library"]
     manifest = installed["manifest"]
+    bundle = installed.get("dependencies") or {}
+    bundled = list(bundle.get("bundled") or [])
+    unresolved = list(bundle.get("unresolved") or [])
     return {
         "ok": True,
         "status": "ok",
@@ -996,6 +1057,8 @@ def _collect_artifacts(plan: _BuildPlan, output: str) -> dict[str, Any]:
         "library": str(library) if library else None,
         "manifest": str(manifest) if manifest else None,
         "warning": None if manifest else "build has no injector/library",
+        "bundled_dependencies": bundled,
+        "unresolved_dependencies": unresolved,
         "qt_version": plan.qt_version,
         "toolchain": plan.toolchain,
         "compiler_version": plan.compiler_version,
@@ -1351,6 +1414,7 @@ async def qt_build(
         compiler_version=compiler_version,
         qt_version=version["version"],
         qt_debug=qt_debug,
+        qt_bin=qt_bin,
         build_type=build_type,
         timeout_s=timeout_s,
     )
@@ -1441,10 +1505,13 @@ async def qt_attach(
 
     Failures are self-describing: ``error.reason`` is one of
     ``injector_already_loaded``, ``artifact_missing``, ``artifact_ambiguous``,
-    ``qt_runtime_flavor_mismatch``, ``timeout_waiting_qcoreapp``,
-    ``target_not_ready``, ``permission_denied`` or ``injection_failed``, and
-    ``error.details`` carries the target snapshot, the chosen artifact, the
-    already-loaded injector and the artifact ``qt_attach`` expected.
+    ``missing_dependency``, ``qt_runtime_flavor_mismatch``,
+    ``timeout_waiting_qcoreapp``, ``target_not_ready``, ``permission_denied`` or
+    ``injection_failed``, and ``error.details`` carries the target snapshot, the
+    chosen artifact, the already-loaded injector and the artifact
+    ``qt_attach`` expected. ``missing_dependency`` comes with
+    ``details.missing``: the DLLs the target process cannot resolve, which is
+    what a bare ``LoadLibraryW returned NULL`` never told you.
     ``error.restart_required`` means the target must be restarted before an
     injector can be loaded again; a rebuild alone cannot replace a library that
     is already mapped into the process.

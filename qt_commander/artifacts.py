@@ -5,6 +5,7 @@ Layout:
         manifest.json
         bin/qtc-inject[.exe]
         lib/qt_commander_inject.dll | libqt_commander_inject.so
+        lib/<runtime dependency>.dll   (Windows: the Qt runtime it links)
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
+
+from . import dependencies
 
 ROOT = Path(__file__).resolve().parents[1] / "artifacts"
 
@@ -172,6 +175,7 @@ def write_manifest(
     injector: str,
     library: str,
     source: dict[str, Any] | None = None,
+    dependencies: dict[str, Any] | None = None,
 ) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     manifest = {
@@ -194,6 +198,13 @@ def write_manifest(
     }
     if source:
         manifest["source"] = dict(source)
+    if dependencies is not None:
+        # ``unresolved`` is recorded, not fatal: those names may still be
+        # supplied by the target process (its own deployment, or the system).
+        manifest["dependencies"] = {
+            "bundled": list(dependencies.get("bundled") or []),
+            "unresolved": list(dependencies.get("unresolved") or []),
+        }
     path = directory / "manifest.json"
     path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return path
@@ -247,6 +258,72 @@ def find_built_file(build: Path, names: tuple[str, ...]) -> Path | None:
     return None
 
 
+def bundle_dependencies(
+    library: Path, source_dirs: list[Path]
+) -> dict[str, Any]:
+    """Copy the DLLs ``library`` imports into its own directory.
+
+    An injected library is loaded with ``LOAD_WITH_ALTERED_SEARCH_PATH``, so
+    its dependencies resolve from its own directory rather than from the
+    target's deployment.  Anything that is not bundled here therefore has to
+    come from the target process (already mapped, or on PATH) -- which is
+    exactly what goes wrong when a target does not itself use, say,
+    Qt5QuickWidgets.
+
+    Only files found in ``source_dirs`` are copied: Windows' own modules are
+    never bundled, and the MSVC *debug* CRT is deliberately not redistributed.
+    Both stay the target deployment's responsibility and are verified again by
+    ``dependencies.preflight`` before injection.
+    """
+    sources = [Path(path) for path in source_dirs if Path(path).is_dir()]
+    if not sources:
+        return {"bundled": [], "unresolved": [], "source_dirs": []}
+    resolution = dependencies.resolve(library, sources, loaded=set())
+    destination = library.parent
+    listings: dict[Path, dict[str, Path]] = {}
+
+    def real_path(source: Path) -> Path:
+        """Recover the on-disk spelling of a case-insensitively resolved file.
+
+        Import names are lowercased, and on Windows ``directory / name`` finds
+        the file without adopting its real spelling; keeping it would stage
+        ``qt5cored.dll`` next to Qt's own ``Qt5Cored.dll``.
+        """
+        directory = source.parent
+        listing = listings.get(directory)
+        if listing is None:
+            try:
+                listing = {
+                    entry.name.lower(): entry
+                    for entry in directory.iterdir()
+                    if entry.is_file()
+                }
+            except OSError:
+                listing = {}
+            listings[directory] = listing
+        return listing.get(source.name.lower(), source)
+
+    bundled: list[str] = []
+    for resolved_source in resolution["resolved"].values():
+        source = real_path(Path(resolved_source))
+        target = destination / source.name
+        if target.exists():
+            continue
+        shutil.copy2(source, target)
+        bundled.append(target.name)
+    # Report only what is genuinely unaccounted for: a module Windows provides
+    # (System32, or the redistributable runtime) is not this artifact's job.
+    unresolved = [
+        name for name in resolution["missing"]
+        if not dependencies.system_provided(name)
+    ]
+    return {
+        "bundled": sorted(bundled),
+        "unresolved": sorted(unresolved),
+        "source_dirs": [str(path) for path in sources],
+    }
+
+
 def install_from_build(
     build: Path,
     *,
@@ -258,6 +335,7 @@ def install_from_build(
     qt_debug: bool,
     build_type: str,
     root: Path | None = None,
+    qt_bin: Path | None = None,
 ) -> dict[str, Any]:
     """Copy a CMake build tree into the artifact layout and write its manifest.
 
@@ -280,6 +358,7 @@ def install_from_build(
     manifest = None
     injector_path = None
     library_path = None
+    bundle: dict[str, Any] = {"bundled": [], "unresolved": [], "source_dirs": []}
     if injector and library:
         bin_dir = artifact_dir / "bin"
         lib_dir = artifact_dir / "lib"
@@ -289,6 +368,10 @@ def install_from_build(
         library_path = lib_dir / library.name
         shutil.copy2(injector, injector_path)
         shutil.copy2(library, library_path)
+        if qt_bin is not None and os_name == "windows":
+            # PE imports are the only ones that need staging: on Linux the
+            # ELF loader resolves them from the target's own runtime.
+            bundle = bundle_dependencies(library_path, [qt_bin])
         manifest = write_manifest(
             artifact_dir,
             os_name=os_name,
@@ -301,12 +384,16 @@ def install_from_build(
             injector=f"bin/{injector.name}",
             library=f"lib/{library.name}",
             source=source,
+            dependencies=(
+                bundle if qt_bin is not None and os_name == "windows" else None
+            ),
         )
     return {
         "artifact_dir": artifact_dir,
         "injector": injector_path,
         "library": library_path,
         "manifest": manifest,
+        "dependencies": bundle,
         "build_id": compose_build_id(
             qt_version=qt_version,
             compiler=compiler,

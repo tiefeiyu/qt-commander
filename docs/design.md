@@ -522,6 +522,8 @@ inject：
     库答已有会话 → E_SESSION_EXISTS
     目标已加载 qt_commander_inject 且无 live descriptor → injector_already_loaded（restart_required）
     无匹配 artifact → artifact_missing；多个匹配 → artifact_ambiguous
+    宿主侧解析注入库导入表，目标进程解析不到的模块（且已加载集合可信）
+        → E_INJECTION_MISSING_DEPENDENCY（details.missing，不发起远程线程）
     受保护/反注入 → E_INJECTION_BLOCKED
     权限不足 → E_PERMISSION（reason=permission_denied）
     已加载 DLL 但库内等不到 QCoreApplication → timeout_waiting_qcoreapp，
@@ -640,7 +642,7 @@ inject：
 |---|---|
 | 会话 | `E_PROCESS_GONE`、`E_SESSION_EXISTS`、`E_SESSION_EXPIRED`、`E_AMBIGUOUS_SESSION`、`E_MODE_CONFLICT` |
 | linked | `E_LINKED_NOT_FOUND`、`E_LINKED_UNREACHABLE`、`E_LINKED_STALE`、`E_LINKED_INVALID`、`E_LINKED_IDENTITY`、`E_LINKED_BUSY`、`E_LINKED_NOT_LOADED` |
-| 注入 | `E_INJECTION_BLOCKED`、`E_INJECTION_FAILED`、`E_PERMISSION`、`E_TARGET_NOT_QT` |
+| 注入 | `E_INJECTION_BLOCKED`、`E_INJECTION_FAILED`、`E_INJECTION_MISSING_DEPENDENCY`、`E_PERMISSION`、`E_TARGET_NOT_QT` |
 | 策略 | `E_POLICY_BLOCKED`（details.policy：hardened/cig/ppl/edr/ptrace_scope） |
 | 协议 | `E_PROTOCOL`（major 致命）、`E_AUTH_FAILED`、`E_BUSY`、`E_EXPIRED`、`E_CANCELLED`、`E_TARGET_TIMEOUT` |
 | 查询 | `E_NOT_FOUND`、`E_AMBIGUOUS`、`E_HIDDEN`、`E_DISABLED`、`E_STALE_ID`、`E_INVALID_FILTER`、`E_RESULT_TOO_LARGE`、`E_COORDS_UNAVAILABLE` |
