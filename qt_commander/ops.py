@@ -7,6 +7,7 @@ drifting into subtly different payloads.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from typing import Any, Mapping
 
@@ -30,6 +31,7 @@ ACTIONS = frozenset(
         "set_geometry",
         "scroll",
         "drag",
+        "drop",
     }
 )
 MOUSE_BUTTONS = frozenset({"left", "right", "middle", "back", "forward"})
@@ -282,6 +284,7 @@ async def act(
     dy: float = 0.0,
     to: str | Mapping[str, Any] | None = None,
     duration_ms: int = 300,
+    paths: list[str] | None = None,
     expect: Mapping[str, Any] | list[Mapping[str, Any]] | None = None,
     timeout_ms: int = 2000,
     settle_ms: int = 0,
@@ -305,6 +308,11 @@ async def act(
         raise ValueError("settle_ms must be >= 0")
     if duration_ms < 0:
         raise ValueError("duration_ms must be >= 0")
+    if paths is not None:
+        if not paths:
+            raise ValueError("paths must be a non-empty list")
+        if not all(isinstance(path, str) and os.path.isabs(path) for path in paths):
+            raise ValueError("paths must contain absolute file paths")
     params = _clean(
         {
             "target": target,
@@ -323,6 +331,7 @@ async def act(
             "dy": dy,
             "to": to,
             "duration_ms": duration_ms,
+            "paths": paths,
             "timeout_ms": timeout_ms,
             "settle_ms": settle_ms,
             "wait_ms": wait_ms,

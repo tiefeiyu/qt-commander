@@ -168,10 +168,16 @@ qt_status -> qt_attach -> qt_windows -> qt_query -> qt_act
   QWindow/QQuickWindow; restore preserves the pre-minimize geometry.
   `action="set_geometry"` with `geometry={x,y,w,h}` reports the actual
   `resolved.rect` and an `applied` flag.
-- `qt_act` supports click/dblclick/type/focus/key/scroll/hover/drag and
-  declarative `expect` (where/props/gone). `type` finds the first editable
-  child for container targets and returns `E_NOT_EDITABLE` when none exists.
-  Virtual items support click/dblclick.
+- `qt_act` supports click/dblclick/press/release/context_menu/hover/scroll/
+  drag/drop/type/focus/key and declarative `expect` (where/props/gone). The
+  mouse surface works on QWidget targets, QML items and QML windows; `drop`
+  delivers target-side file-drag events with `paths`; `focus` is QWidget-only,
+  and `type` needs a text property (QML) or an editable child (QWidget,
+  `E_NOT_EDITABLE` otherwise). Widget-backed virtual items support
+  click/dblclick/context_menu. `position` is element-relative (default: the
+  centre) and `drag` accepts a point or a locator; a QML `MouseArea.drag`
+  target lags the pointer by the platform drag threshold, and `duration_ms`
+  paces the drag steps.
 - Targets may use a plain string as a QML `qml_id`, or combine
   `qml_id`/`text`/`class`/`objectName` (child text is included). Text matches
   fold into the nearest actionable ancestor; e.g. a label inside a button

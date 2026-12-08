@@ -92,8 +92,9 @@ Critical rules:
   qt_methods and signature= for overloads.
 - A right-click does not open a context menu: qt_act(button="right") only sends
   the mouse events. Call qt_act(action="context_menu") (or pass
-  context_menu=true) to send the QContextMenuEvent; a modal menu then returns
-  running + task_id, so query qt_windows and pick the item with qt_act.
+  context_menu=true) — that sends a QContextMenuEvent to a QWidget target and a
+  right-button click to a QML target. A modal menu then returns running +
+  task_id, so query qt_windows and pick the item with qt_act.
 - Injection: qt_attach failures carry error.reason and error.details
   (target snapshot, chosen artifact, loaded injector, expected artifact).
   If error.restart_required is true the target process must be restarted;
@@ -1999,6 +2000,7 @@ async def qt_act(
     dy: float = 0.0,
     to: str | dict[str, Any] | None = None,
     duration_ms: int = 300,
+    paths: list[str] | None = None,
     expect: dict[str, Any] | list[dict[str, Any]] | None = None,
     timeout_ms: int = 2000,
     settle_ms: int = 0,
@@ -2012,22 +2014,50 @@ async def qt_act(
 
     Use for user-like input; use qt_set for property writes and qt_call for
     slots. Actions: click/dblclick/press/release/context_menu/hover/type/
-    focus/key/scroll/drag, plus minimize/restore/set_geometry for window
+    focus/key/scroll/drag/drop, plus minimize/restore/set_geometry for window
     targets (set_geometry takes ``geometry={x,y,w,h}``). ``target`` can be a
     node id, a string QML id, or an object with
     id/qml_id/text/class/objectName; use ``nth`` for ambiguity. Hidden targets
     require ``include_hidden=true``. ``expect`` verifies a declarative state;
     ``type`` accepts clear/submit.
 
+    Which actions a target kind supports: QWidget targets take every action;
+    QML items and QML windows take the mouse surface (click/dblclick/press/
+    release/context_menu/hover/scroll/drag), key and drop; a QML item with a
+    text property also takes type; ``focus`` is QWidget-only. Widget-backed
+    virtual items (tabs, cells, menu entries) take click/dblclick/
+    context_menu.
+
+    ``position`` is element-relative — the item's own coordinates for a QML
+    item, widget coordinates for a widget, window coordinates for a window
+    target — and defaults to the centre. Widget-backed virtual items do not
+    implement ``position``: they act at the item's centre and reject the
+    argument. ``drag`` starts at ``position`` and
+    ``to`` is another element-relative point, or a locator whose centre is the
+    destination. A QML MouseArea.drag target lags the pointer by the platform
+    drag threshold (Qt resets a smoothed drag's origin when the threshold is
+    crossed), so ``to`` is where the pointer ends, not always where the item
+    stops; the widget path has no such lag. ``duration_ms`` paces the move
+    steps (default 300; 0 dispatches them as fast as possible).
+
+    ``drop`` sends the target-side of a file drag — DragEnter, DragMove, Drop
+    with ``paths`` as file URLs — to a QWidget, QML item or QML window; the
+    source side (the OS drag loop) is not driven, so ``accepted`` reports what
+    the target did with the drop. ``paths`` are absolute local paths.
+
     ``button`` selects left (default), right, middle, back or forward and
     applies to click/dblclick/press/release/drag. ``modifiers`` is a list of
     ctrl/shift/alt/meta applied to the dispatched mouse, wheel and key events.
+    ``context_menu`` on a QML target is a right-button click (Qt Quick
+    implements menus on MouseArea's right button) and ignores ``button``; on a
+    QWidget target it sends a QContextMenuEvent. ``context_menu=true`` on a
+    click appends that menu request. ``press``/``release`` are separate calls
+    that keep the held-button state across them and report ``held_buttons``.
 
     A right-click does *not* open a context menu by default: it dispatches the
     mouse events only. When the application should show its menu, pass
     ``context_menu=true`` to the click or call
-    ``qt_act(action="context_menu")``, which sends a QContextMenuEvent at the
-    position without any mouse events. A menu that runs modally makes this call
+    ``qt_act(action="context_menu")``. A menu that runs modally makes this call
     return ``{"state": "running", "task_id": ...}``; query ``qt_windows`` for
     the popup and use qt_act to choose an item.
 
@@ -2074,6 +2104,7 @@ async def qt_act(
             dy=dy,
             to=to,
             duration_ms=duration_ms,
+            paths=paths,
             expect=expect,
             timeout_ms=timeout_ms,
             settle_ms=settle_ms,

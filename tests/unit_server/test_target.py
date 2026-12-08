@@ -312,7 +312,11 @@ def test_injection_state_transitions():
     ) == ("loaded", False)
 
 
-def test_target_info_reports_missing_artifact():
+def test_target_info_reports_missing_artifact(monkeypatch, tmp_path):
+    # The loader PATH is part of the evidence chain; a developer shell with a
+    # Qt kit on PATH (or CI rebuilding one) would otherwise turn this into a
+    # loader-path detection and make the test environment-dependent.
+    monkeypatch.setenv("PATH", str(tmp_path))
     info = target.target_info(pid=os.getpid())
     assert info["expected_artifact"] is None
     assert info["expected_artifact_error"]["error"] == "E_ARTIFACT_NOT_FOUND"

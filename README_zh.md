@@ -168,9 +168,14 @@ qt_status -> qt_attach -> qt_windows -> qt_query -> qt_act
   QWindow/QQuickWindow；restore 保持原几何。
   `action="set_geometry"` + `geometry={x,y,w,h}` 返回实际 `resolved.rect`
   和 `applied`。
-- `qt_act` 支持 click/dblclick/type/focus/key/scroll/hover/drag，以及声明式
-  `expect`（where/props/gone）；`type` 对容器目标自动寻找可编辑子控件，
-  找不到返回 `E_NOT_EDITABLE`；虚拟 item 支持 click/dblclick。
+- `qt_act` 支持 click/dblclick/press/release/context_menu/hover/scroll/drag/
+  drop/type/focus/key，以及声明式 `expect`（where/props/gone）。鼠标动作对
+  QWidget、QML item 和 QML 窗口都可用；`drop` 用 `paths` 投递目标端的文件
+  拖放事件；`focus` 仅 QWidget，`type` 需要 text 属性（QML）或可编辑子控件
+  （QWidget，否则返回 `E_NOT_EDITABLE`）。QWidget 型虚拟 item 支持
+  click/dblclick/context_menu。`position` 是元素相对坐标（缺省中心），
+  `drag` 的 `to` 可以是点或 locator；QML `MouseArea.drag` 的滑块会因平台拖动
+  阈值落后指针一点，`duration_ms` 给拖动步进定速。
 - target 可直接用字符串作为 QML `qml_id`，也可组合
   `qml_id`/`text`/`class`/`objectName`（含子节点文本）。文本命中会自动折叠到
   最近的可点击祖先；例如按钮内标签会点击按钮。隐藏目标默认排除，除非传

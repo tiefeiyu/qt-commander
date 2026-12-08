@@ -175,7 +175,7 @@ props: { ...过滤器... }
 - `scope`：`{id}` 或 `{window}`；缺省所有顶层窗口；已支持限定到任意 widget 子树。
 - `where` 支持 `id`/`class`/`inherits`/`object_name`（兼容 `objectName`）/`qml_id`/`qml_type`/`text`/`props`；字符串默认精确匹配，支持 `*`/`?` 通配和 `{contains/startsWith/regex/equals: "..."}`；无效值返回 `E_INVALID_FILTER` 并列出支持键。`inherits` 沿 metaobject 继承链匹配，`{"inherits":"QTableView"}` 可命中 `QTableWidget`。
 - `coords:"screen"` 为每个节点增加 `screen_rect`；`coords:"parent"`（默认）只给局部 rect。截图 legend 也带 `screen_rect`。
-- QML-only 应用（QQuickWindow/QQuickView，没有 QWidget 顶层）也作为顶层根：`qt_windows` 返回 `QQuickWindow`，`qt_query`/`qt_items`/`qt_get`/`qt_act`/`qt_screenshot` 走通用 QML item 路径；QML 虚拟 id 形如 `<tag>.vqml.<window>.<ptr>`。QML 点击会沿 parentItem 找到可接受左键的祖先/AbstractButton/MouseArea；QML `key` 发到窗口，`type`/`set` 写 `text`/可写属性并返回 `text_after`/old/new；对 QML 虚拟 id 截图会裁剪到该 item 的 scene rect。
+- QML-only 应用（QQuickWindow/QQuickView，没有 QWidget 顶层）也作为顶层根：`qt_windows` 返回 `QQuickWindow`，`qt_query`/`qt_items`/`qt_get`/`qt_act`/`qt_screenshot` 走通用 QML item 路径；QML 虚拟 id 形如 `<tag>.vqml.<window>.<ptr>`。QML 的鼠标动作全部经 `QWindow` 合成事件（scene 坐标）：`position` 按目标 item 自身坐标解释、缺省中心；`press`/`release` 跨调用保持 held 状态；`drag` 以 `to`（item 相对点或 locator 中心）为指针终点，插值 10 步并按 `duration_ms` 定速；`hover` 用一次 MouseMove 加 `QEvent::Leave` 驱动 QQuickWindow 的 hover 家族；`scroll` 在该点发 `QWheelEvent`；`context_menu` 对 QML 是右键点击（Qt Quick 没有把 `QContextMenuEvent` 送到 item 的通道，菜单挂在 MouseArea 右键上）；`drop` 向窗口发 DragEnter/DragMove/Drop（`text/uri-list`）；QML `key` 发到窗口，`type`/`set` 写 `text`/可写属性并返回 `text_after`/old/new；对 QML 虚拟 id 截图会裁剪到该 item 的 scene rect。
 - `limit` 是软截断：超出时返回部分树并置 `count/total/limit/truncated`，不再用 `E_RESULT_TOO_LARGE` 直接拒绝；硬上限仍是 2000。
 - 输出嵌套树；根是顶层窗口（或 scope 节点）。
 - `where` 存在时返回剪枝树：命中节点带 `matched:true`，祖先保留结构。
@@ -218,7 +218,7 @@ props: { ...过滤器... }
 ```python
 qt_act(
     target,                  # locator 或 {id}
-    action,                  # click|dblclick|press|release|context_menu|hover|type|key|focus|scroll|drag
+    action,                  # click|dblclick|press|release|context_menu|hover|type|key|focus|scroll|drag|drop
     nth=0,
     position=None,           # 元素相对坐标；缺省中心
     button="left",           # left|right|middle|back|forward
@@ -241,9 +241,12 @@ qt_act(
 
 - 单一工具；`select`/`check` 不单列，用 click 组合。
 - 鼠标事件按"真实事件"填满三元组：`button`、`buttons` 掩码、`modifiers`，并给出控件内/窗口内/屏幕三套坐标。
+- 目标能力：QWidget 支持全部动作；QML item 与 QQuickWindow 支持鼠标面（click/dblclick/press/release/context_menu/hover/scroll/drag）、`key` 与 `drop`，带 `text` 属性的 QML item 还支持 `type`；`focus` 仅 QWidget；QWidget 型虚拟 item（tab/cell/menu 等）只支持 click/dblclick/context_menu。
+- `position` 是元素相对坐标（QML item 自身坐标 / 控件坐标 / 窗口坐标），缺省为元素中心。QWidget 窗口的鼠标动作不再强制要求 `position`；QWidget 的 `scroll`/`hover` 也按 `position` 选指针下的控件（此前固定取控件中心）。QWidget 型虚拟 item 未实现逐项 `position`（显式拒绝）、也不实现 key/type，只支持 click/dblclick/context_menu。QML 鼠标动作在返回体回显换算后的 scene 点（`resolved.point`，`drag` 另有 `resolved.to`）。
 - **右键不等于菜单**：`button="right"` 只发鼠标事件；要菜单请用 `context_menu=true` 或
-  `action="context_menu"`。模态菜单会让本次调用返回 `running` + `task_id`。
-- `press`/`release` 可分开执行，`press` 的结果带 `held_buttons`，`release` 清除对应位。
+  `action="context_menu"`。QWidget 目标发 `QContextMenuEvent`；QML/窗口目标是右键点击（Qt Quick 的菜单挂在 MouseArea 右键上），并忽略 `button`。`click` + `context_menu=true` 会追加同一个菜单请求。模态菜单会让本次调用返回 `running` + `task_id`。
+- `press`/`release` 可分开执行，覆盖 QWidget、QML item 与 QQuickWindow；`press` 的结果带 `held_buttons`，`release` 清除对应位。
+- `drag` 的 `to` 是元素相对点或 locator 中心；QML `MouseArea.drag` 默认 smoothed，越过平台拖动阈值时会重置拖动起点，因此被拖 item 会落后指针约一个阈值——`to` 描述指针终点，widget 路径无此滞后。`duration_ms` 用来给移动步进定速（默认 300，0 表示尽快派发）。
 - 动作在库内、GUI 线程、执行前解析 locator；strict：多个命中返回 `E_AMBIGUOUS` + 候选，不猜。
 - 默认真实 QPA 管线；`input:"api"` 只对虚拟节点的 `invoke` 生效（待定）。
 - `wait_ms` 到期时动作仍在目标里执行（典型是点击打开了模态框）：先回
@@ -707,7 +710,7 @@ inject：
 - `qt_screenshot` 在 MCP 层限制单张 PNG 约 6 MiB；超限会自动降低 `max_width` 重截并返回 `auto_downscaled/requested_max_width`，避免大图导致 MCP 连接断开。截图使用 widget grab（而不是原生窗口 grabWindow），避免 Windows 标题栏造成 annotation 偏移。`width` 是逻辑宽度，`pixel_width` 是 dpr 放大后的实际图像宽度；无 target 时只有可见普通 top-level 窗口参与歧义判断，QMenu/QToolTip 等 popup 不计入。
 - `qt_commander/server.py` 注册 21 个工具：`status/target_info/processes/environments/build/build_status/attach/detach/windows/query/items/act/batch/wait/screenshot/get/set/call/methods/source/task`。
 - `scripts/mcp_linked_smoke.py` 通过 stdio 实测：`qt_attach` → `qt_windows`/`qt_query` → `qt_act` → `qt_screenshot` → `qt_detach`；另测 `qt_get`/`qt_set`/`qt_call` 和 `qt_items`。
-- 当前可用：linked/injection attach/detach、windows（top-level id/title/active/modal/screen_pos）、query、items、act（click/dblclick/type/focus/key/scroll/hover/drag）、batch/wait、screenshot、get/set/call、source、task、build、environments。
+- 当前可用：linked/injection attach/detach、windows（top-level id/title/active/modal/screen_pos）、query、items、act（click/dblclick/press/release/context_menu/hover/type/focus/key/scroll/drag/drop）、batch/wait、screenshot、get/set/call、source、task、build、environments。
 - 目标端所有数据请求进同一条 FIFO 队列，由事件循环里的 job 执行（`handle()` 只解析和投递），因此槽里 `exec()` 卡住时同一条连接仍能继续收请求。`act`/`call`/`set` 带 `wait_ms`（默认 1000/3000 ms）：超时先回 `{state:"running", task_id}`，任务完成后结果写入任务表（TTL 5 分钟、上限 256），`qt_task(task_id, wait_ms)` 取回；已响应但仍在执行的任务不阻塞队列，`ping` 返回 `queued/inflight/active`。
 - **资源生命周期**：`Task` 入队后由 `queue_` 持有，出队由 `active_` 持有，超时后进 `inflight_`，完成时由 `finishTask` 释放；连接断开时清理该连接尚未启动的排队任务，`~Server` 释放剩余排队任务。`inflight_` 里的任务仍压在目标栈帧上，**不能**删除；进程退出时 `stop()` 检查 `busy()`，故意泄漏 Server 而不是制造 use-after-free。每个 task 的 `QTimer` 是 `Server` 子对象，超时/完成时 `stop()+deleteLater()`。`queue_` 上限 256（超出回 `E_BUSY`），`completed_` 由 `pruneTasks` 每 30 s 按 TTL 清理。
 - `qt_windows` 返回每个 top-level 窗口的 `id/class/objectName/title/rect/screen_pos/screen/visible/minimized/active/modal/popup/tooltip/child_count`；支持 `visible`、`class` matcher、`limit/offset` 过滤/分页；父窗口下的 dialog 也会在列表中出现。没有 target 的 `qt_screenshot` 在多个可见 top-level 窗口时返回 `E_AMBIGUOUS`，不会静默选 activeWindow；最小化窗口的 screenshot/act 明确返回 `E_HIDDEN`。
@@ -726,7 +729,7 @@ inject：
 - descriptor 改为 `descriptor-<pid>.json`，POSIX 下目录 0700/文件 0600；`aboutToQuit` 清理；Python 扫描并拒绝 symlink/超大/权限过宽。
 - descriptor 带 `process_start_time`/`scope`/`library_build_id`；Python 用 `psutil` 比对进程创建时间（0.25s 容差），不一致 → `E_LINKED_STALE`。
 - `qt_status(session_id)` 支持 live ping；`qt_attach` 增加 `session_id/mode/build_id`；`qt_detach(purge)` 对未实现 purge 显式报错。
-- 虚拟 item id 现在可被 `qt_get` 读取、`qt_act` click/dblclick；tab 用 `QTabWidget` page、menu 用 `QAction`、header 用 logical index、cell 用 `QPersistentModelIndex` 重算 rect，index 仅作 fallback。
+- 虚拟 item id 现在可被 `qt_get` 读取；QWidget 型虚拟 item 支持 `qt_act` click/dblclick/context_menu，QML item 支持完整鼠标面、key/type 与 drop；tab 用 `QTabWidget` page、menu 用 `QAction`、header 用 logical index、cell 用 `QPersistentModelIndex` 重算 rect，index 仅作 fallback。
 - `qt_wait` 用剩余 deadline 作为每次 query 的超时；query 超时返回 `matched:false`。
 - `qt_batch` 先校验全部 step 再执行，传输异常保留已完成 steps。
 - `qt_build` 已可用：选择发现的 Qt kit，`cmake` configure + build，返回 `build_id/build_dir/output`；MinGW 自动定位编译器；MSVC 通过 `vswhere` 自动发现 VS2022/2026 的 `vcvars64.bat`，也接受显式 `vcvars_path`。实测 Qt5.15.2 msvc2019_64 构建 linked app 成功，并用该二进制度过 MCP attach/query/virtual get/act E2E。

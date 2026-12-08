@@ -132,6 +132,18 @@ private:
                            const QJsonObject& params,
                            const QString& ownerId);
     QJsonObject source(const QJsonObject& params);
+    // A parsed QML-item input/drop request. Grouping the validated fields keeps
+    // actQmlItem's signature small and avoids re-parsing params there.
+    struct QmlItemAction {
+        QString action;
+        Qt::MouseButton button = Qt::LeftButton;
+        Qt::KeyboardModifiers modifiers = Qt::NoModifier;
+        bool wantContextMenu = false;
+        int settleMs = 0;
+    };
+    QJsonObject actQmlItem(const VirtualRef& ref, const QString& id,
+                           const QJsonObject& params,
+                           const QmlItemAction& request);
     QJsonObject actVirtual(const QJsonObject& params, const QString& id);
     QJsonObject buildQmlNode(QWidget* owner, QQuickItem* item,
                              QueryContext& context, int depth, int* serial,

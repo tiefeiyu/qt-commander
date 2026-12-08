@@ -21,6 +21,8 @@
 
 #include "qt_commander/agent.h"
 
+#include "../common/mouse_probe.h"
+
 class CallProbe : public QPushButton {
     Q_OBJECT
 public:
@@ -128,6 +130,22 @@ int main(int argc, char* argv[])
     callProbe->setObjectName(QStringLiteral("callProbe"));
     layout->addWidget(callProbe);
 
+    // Records the event each synthetic mouse action actually delivers; the
+    // widget-side e2e reads its text/accessibleName back over RPC.
+    auto* mouseProbe = new MouseProbe(central);
+    mouseProbe->setObjectName(QStringLiteral("mouseProbe"));
+    layout->addWidget(mouseProbe);
+
+    // A drop parent that accepts drops with a plain child under the pointer:
+    // the platform walks up to the accepting ancestor, so the synthetic drop
+    // must do the same.
+    auto* dropParent = new MouseProbe(central);
+    dropParent->setObjectName(QStringLiteral("dropParent"));
+    layout->addWidget(dropParent);
+    auto* dropChild = new QLabel(QStringLiteral("drop child"), dropParent);
+    dropChild->setObjectName(QStringLiteral("dropChild"));
+    dropChild->setGeometry(0, 0, 200, 40);
+
     QObject::connect(top, &QPushButton::clicked, status, [status]() {
         status->setText(QStringLiteral("clicked"));
     });
@@ -142,7 +160,7 @@ int main(int argc, char* argv[])
     auto* about = menu->addAction(QStringLiteral("About"));
     about->setObjectName(QStringLiteral("actionAbout"));
 
-    window.resize(480, 560);
+    window.resize(480, 800);
     window.show();
 
     qt_commander::StartOptions options;

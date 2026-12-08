@@ -34,6 +34,10 @@
 #include <QMetaObject>
 #include <QPainter>
 #include <QContextMenuEvent>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
+#include <QMimeData>
 #include <QPen>
 #include <QMetaProperty>
 #include <QMetaType>
@@ -57,6 +61,7 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QTcpSocket>
+#include <QThread>
 #include <QTimer>
 #include <QTreeView>
 #include <QWheelEvent>
@@ -189,11 +194,8 @@ QJsonArray mouseModifiersToJson(Qt::KeyboardModifiers modifiers)
     return values;
 }
 
-QJsonObject mouseSummary(Qt::MouseButton button, Qt::MouseButtons buttons,
-                         Qt::KeyboardModifiers modifiers)
+QJsonArray heldButtonsToJson(Qt::MouseButtons buttons)
 {
-    QJsonObject summary;
-    summary.insert(QStringLiteral("button"), mouseButtonName(button));
     QJsonArray held;
     const Qt::MouseButton all[] = {Qt::LeftButton, Qt::RightButton,
                                    Qt::MiddleButton, Qt::BackButton,
@@ -202,7 +204,15 @@ QJsonObject mouseSummary(Qt::MouseButton button, Qt::MouseButtons buttons,
         if (buttons & candidate)
             held.append(mouseButtonName(candidate));
     }
-    summary.insert(QStringLiteral("buttons"), held);
+    return held;
+}
+
+QJsonObject mouseSummary(Qt::MouseButton button, Qt::MouseButtons buttons,
+                         Qt::KeyboardModifiers modifiers)
+{
+    QJsonObject summary;
+    summary.insert(QStringLiteral("button"), mouseButtonName(button));
+    summary.insert(QStringLiteral("buttons"), heldButtonsToJson(buttons));
     summary.insert(QStringLiteral("modifiers"),
                    mouseModifiersToJson(modifiers));
     return summary;
@@ -249,6 +259,185 @@ void sendWindowMouse(QWindow* window, QEvent::Type type, const QPointF& pos,
     const QPointF global = window->mapToGlobal(pos.toPoint());
     QMouseEvent event(type, pos, global, button, buttons, modifiers);
     QCoreApplication::sendEvent(window, &event);
+}
+
+// QWindow (QML) wheel delivery: angle deltas are what wheel handlers read;
+// pixelDelta stays empty because callers pass angle deltas and a handler that
+// prefers pixels falls back to angleDelta.
+void sendWindowWheel(QWindow* window, const QPointF& pos,
+                     const QPoint& angleDelta,
+                     Qt::KeyboardModifiers modifiers)
+{
+    if (!window)
+        return;
+    const QPointF global = window->mapToGlobal(pos.toPoint());
+    QWheelEvent event(pos, global, QPoint(), angleDelta, Qt::NoButton,
+                      modifiers, Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(window, &event);
+}
+
+// QML context menus are implemented on MouseArea's right button; a
+// QContextMenuEvent is a widget-path mechanism with no QML item delivery, so
+// driving a menu is a right-button click, not an event the widget path sends.
+// `held` is the buttons mask already held down (press/release are separate
+// actions): a right click while the left button is held must carry both.
+// Returns false when the window died during the sequence; every event re-reads
+// the guard because a press/menu handler can close the window.
+bool sendWindowContextMenuClick(const QPointer<QWindow>& guard,
+                                const QPointF& pos, Qt::MouseButtons held,
+                                Qt::KeyboardModifiers modifiers)
+{
+    QWindow* window = guard.data();
+    if (!window)
+        return false;
+    sendWindowMouse(window, QEvent::MouseMove, pos, Qt::NoButton, held,
+                    modifiers);
+    QCoreApplication::processEvents();
+    window = guard.data();
+    if (!window)
+        return false;
+    sendWindowMouse(window, QEvent::MouseButtonPress, pos, Qt::RightButton,
+                    held | Qt::RightButton, modifiers);
+    QCoreApplication::processEvents();
+    window = guard.data();
+    if (!window)
+        return false;
+    sendWindowMouse(window, QEvent::MouseButtonRelease, pos, Qt::RightButton,
+                    held, modifiers);
+    QCoreApplication::processEvents();
+    return !guard.isNull();
+}
+
+// ---- File drop (drag and drop) -------------------------------------------
+// A drop is a different event family from the mouse gestures above. The source
+// side of a file-manager drag lives in another process (the OS drag loop) and
+// cannot be driven from inside the target, so only the target-side sequence is
+// synthesized; it carries the same MIME URLs a real drop would.
+struct DropPayload {
+    QMimeData mimeData;
+    QStringList paths;
+};
+
+bool buildDropPayload(const QJsonObject& params, DropPayload* payload,
+                      QJsonObject* error)
+{
+    const QJsonValue pathsValue = params.value(QStringLiteral("paths"));
+    if (!pathsValue.isArray()) {
+        error->insert(QStringLiteral("error"),
+                      QStringLiteral("E_INVALID_ARGUMENT"));
+        error->insert(QStringLiteral("message"),
+                      QStringLiteral("drop requires paths=[absolute file "
+                                     "paths]"));
+        return false;
+    }
+    QList<QUrl> urls;
+    for (const QJsonValue& value : pathsValue.toArray()) {
+        const QString path = value.toString();
+        if (path.isEmpty())
+            continue;
+        if (QDir::isRelativePath(path)) {
+            error->insert(QStringLiteral("error"),
+                          QStringLiteral("E_INVALID_ARGUMENT"));
+            error->insert(QStringLiteral("message"),
+                          QStringLiteral("drop path must be absolute: %1")
+                              .arg(path));
+            return false;
+        }
+        urls.append(QUrl::fromLocalFile(path));
+        payload->paths.append(path);
+    }
+    if (urls.isEmpty()) {
+        error->insert(QStringLiteral("error"),
+                      QStringLiteral("E_INVALID_ARGUMENT"));
+        error->insert(QStringLiteral("message"),
+                      QStringLiteral("drop requires at least one path"));
+        return false;
+    }
+    payload->mimeData.setUrls(urls);
+    return true;
+}
+
+// duration_ms clamped to a non-negative value; 0 means "dispatch the steps as
+// fast as possible" (no pacing).
+int dragDurationMs(const QJsonObject& params)
+{
+    return qMax(0, params.value(QStringLiteral("duration_ms")).toInt(300));
+}
+
+void addDropResult(QJsonObject* result, bool accepted,
+                   const QStringList& paths)
+{
+    result->insert(QStringLiteral("accepted"), accepted);
+    QJsonArray droppedPaths;
+    for (const QString& path : paths)
+        droppedPaths.append(path);
+    result->insert(QStringLiteral("paths"), droppedPaths);
+}
+
+// Target-side DnD to a QQuickWindow: Qt Quick routes DragEnter/DragMove/Drop
+// to the item under the point (dropEvent / DropArea), which is where a real
+// file drop ends up too. Returns false when the window died mid-sequence.
+bool sendWindowDrop(const QPointer<QWindow>& guard, const QPointF& pos,
+                    const QMimeData& mime, Qt::MouseButtons buttons,
+                    Qt::KeyboardModifiers modifiers, bool* accepted)
+{
+    QWindow* window = guard.data();
+    if (!window)
+        return false;
+    QDragEnterEvent enter(pos.toPoint(), Qt::CopyAction, &mime, buttons,
+                          modifiers);
+    QCoreApplication::sendEvent(window, &enter);
+    QCoreApplication::processEvents();
+    window = guard.data();
+    if (!window)
+        return false;
+    QDragMoveEvent move(pos.toPoint(), Qt::CopyAction, &mime, buttons,
+                        modifiers);
+    QCoreApplication::sendEvent(window, &move);
+    QCoreApplication::processEvents();
+    window = guard.data();
+    if (!window)
+        return false;
+    QDropEvent drop(pos, Qt::CopyAction, &mime, buttons, modifiers);
+    QCoreApplication::sendEvent(window, &drop);
+    QCoreApplication::processEvents();
+    // QML's DropArea accepts the drag on enter but its dropEvent does not set
+    // the final accepted bit, so the gesture counts as accepted when the drag
+    // was accepted anywhere along the sequence.
+    if (accepted)
+        *accepted = enter.isAccepted() || move.isAccepted() ||
+                    drop.isAccepted();
+    return !guard.isNull();
+}
+
+// Target-side DnD to a QWidget. The events are in the receiving widget's
+// coordinates, so the caller resolves the widget under the pointer first.
+bool sendWidgetDrop(const QPointer<QWidget>& guard, const QPoint& local,
+                    const QMimeData& mime, Qt::MouseButtons buttons,
+                    Qt::KeyboardModifiers modifiers, bool* accepted)
+{
+    QWidget* widget = guard.data();
+    if (!widget)
+        return false;
+    QDragEnterEvent enter(local, Qt::CopyAction, &mime, buttons, modifiers);
+    QCoreApplication::sendEvent(widget, &enter);
+    QCoreApplication::processEvents();
+    widget = guard.data();
+    if (!widget)
+        return false;
+    QDragMoveEvent move(local, Qt::CopyAction, &mime, buttons, modifiers);
+    QCoreApplication::sendEvent(widget, &move);
+    QCoreApplication::processEvents();
+    widget = guard.data();
+    if (!widget)
+        return false;
+    QDropEvent drop(QPointF(local), Qt::CopyAction, &mime, buttons, modifiers);
+    QCoreApplication::sendEvent(widget, &drop);
+    QCoreApplication::processEvents();
+    if (accepted)
+        *accepted = enter.isAccepted() || move.isAccepted() ||
+                    drop.isAccepted();
+    return !guard.isNull();
 }
 
 // Enter/Leave and the hover family, one event per call so the caller can check
@@ -498,6 +687,19 @@ bool qmlContainsItem(QQuickItem* ancestor, QQuickItem* item)
             return true;
     }
     return false;
+}
+
+// resolveQmlTarget() separates "all matches are hidden" from "several matches,
+// provide nth". Callers need the matching error code and, for an ambiguity, the
+// candidate list; collapsing both into E_NOT_FOUND leaves the caller with no way
+// to pick a target.
+QString qmlResolveErrorCode(const QString& message)
+{
+    if (message.contains(QStringLiteral("all are hidden")))
+        return QStringLiteral("E_HIDDEN");
+    if (message.contains(QStringLiteral("provide nth")))
+        return QStringLiteral("E_AMBIGUOUS");
+    return QStringLiteral("E_NOT_FOUND");
 }
 
 bool resolveQmlTarget(const QJsonValue& target, int nth,
@@ -1198,6 +1400,22 @@ int settlePump(int budgetMs)
             break;
     }
     return int(clock.elapsed());
+}
+
+// Spread a drag's move steps over duration_ms. The GUI thread pumps events in
+// short slices (and sleeps for the remainder) so the target's timers and paint
+// run; handlers that sample wall-clock time then see a gesture instead of a
+// teleport. Callers re-read their lifetime guard after every step.
+void paceDragStep(const QElapsedTimer& clock, qint64 targetMs)
+{
+    while (clock.elapsed() < targetMs) {
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+        const qint64 remaining = targetMs - clock.elapsed();
+        if (remaining <= 0)
+            break;
+        QThread::msleep(
+            static_cast<unsigned long>(qMin<qint64>(remaining, 5)));
+    }
 }
 
 QJsonObject propertySnapshot(const QObject* object)
@@ -2249,28 +2467,93 @@ QJsonObject Server::act(const QJsonObject& params)
                 result.insert(QStringLiteral("resolved"), resolved);
                 return result;
             }
-            if (windowAction == QStringLiteral("click") ||
-                windowAction == QStringLiteral("dblclick")) {
-                const QJsonValue positionValue =
-                    params.value(QStringLiteral("position"));
-                if (!positionValue.isObject()) {
+            if (windowAction == QStringLiteral("drop")) {
+                const QJsonObject positionObject =
+                    params.value(QStringLiteral("position")).toObject();
+                const QPointF point =
+                    positionObject.isEmpty()
+                        ? QPointF(window->width() / 2.0,
+                                  window->height() / 2.0)
+                        : QPointF(positionObject.value(QStringLiteral("x"))
+                                      .toDouble(),
+                                  positionObject.value(QStringLiteral("y"))
+                                      .toDouble());
+                Qt::KeyboardModifiers dropModifiers = Qt::NoModifier;
+                QString dropBadModifier;
+                if (!mouseModifiersFromJson(
+                        params.value(QStringLiteral("modifiers")).toArray(),
+                        &dropModifiers, &dropBadModifier)) {
                     QJsonObject result;
                     result.insert(QStringLiteral("error"),
                                   QStringLiteral("E_INVALID_ARGUMENT"));
                     result.insert(QStringLiteral("message"),
-                                  QStringLiteral("window click requires "
-                                                 "position={x,y}"));
+                                  QStringLiteral("unknown modifier %1; use "
+                                                 "ctrl, shift, alt or meta")
+                                      .arg(dropBadModifier));
                     return result;
                 }
-                const QJsonObject position = positionValue.toObject();
-                const QPointF point(position.value(QStringLiteral("x"))
-                                        .toDouble(),
-                                    position.value(QStringLiteral("y"))
-                                        .toDouble());
+                DropPayload payload;
+                QJsonObject dropError;
+                if (!buildDropPayload(params, &payload, &dropError))
+                    return dropError;
+                bool accepted = false;
+                if (!sendWindowDrop(windowGuard, point, payload.mimeData,
+                                    Qt::LeftButton, dropModifiers, &accepted))
+                    return staleTargetResult();
+                QWindow* current = windowGuard.data();
+                if (!current)
+                    return staleTargetResult();
+                const int settledMs = settlePump(
+                    params.value(QStringLiteral("settle_ms")).toInt(0));
+                const QRect geometry = current->geometry();
+                QJsonObject resolved;
+                resolved.insert(QStringLiteral("id"), virtualId);
+                resolved.insert(
+                    QStringLiteral("class"),
+                    QString::fromLatin1(current->metaObject()->className()));
+                resolved.insert(QStringLiteral("rect"), QJsonObject{
+                    {QStringLiteral("x"), geometry.x()},
+                    {QStringLiteral("y"), geometry.y()},
+                    {QStringLiteral("w"), geometry.width()},
+                    {QStringLiteral("h"), geometry.height()}});
+                resolved.insert(QStringLiteral("point"), QJsonObject{
+                    {QStringLiteral("x"), point.x()},
+                    {QStringLiteral("y"), point.y()}});
+                QJsonObject result;
+                result.insert(QStringLiteral("ok"), true);
+                result.insert(QStringLiteral("action"), windowAction);
+                result.insert(QStringLiteral("dispatched"), true);
+                addDropResult(&result, accepted, payload.paths);
+                result.insert(QStringLiteral("settled_ms"), settledMs);
+                result.insert(QStringLiteral("resolved"), resolved);
+                return result;
+            }
+            const bool windowMouseAction =
+                windowAction == QStringLiteral("click") ||
+                windowAction == QStringLiteral("dblclick") ||
+                windowAction == QStringLiteral("press") ||
+                windowAction == QStringLiteral("release") ||
+                windowAction == QStringLiteral("drag") ||
+                windowAction == QStringLiteral("hover") ||
+                windowAction == QStringLiteral("scroll") ||
+                windowAction == QStringLiteral("context_menu");
+            if (windowMouseAction) {
+                // `position` is window-relative and defaults to the window
+                // centre, matching the documented element-relative default.
+                const QJsonObject positionObject =
+                    params.value(QStringLiteral("position")).toObject();
+                const QPointF point =
+                    positionObject.isEmpty()
+                        ? QPointF(window->width() / 2.0,
+                                  window->height() / 2.0)
+                        : QPointF(positionObject.value(QStringLiteral("x"))
+                                      .toDouble(),
+                                  positionObject.value(QStringLiteral("y"))
+                                      .toDouble());
                 const QString windowButtonName =
                     params.value(QStringLiteral("button"))
                         .toString(QStringLiteral("left"));
-                const Qt::MouseButton windowButton =
+                Qt::MouseButton windowButton =
                     mouseButtonFromName(windowButtonName);
                 if (windowButton == Qt::NoButton) {
                     QJsonObject result;
@@ -2282,6 +2565,10 @@ QJsonObject Server::act(const QJsonObject& params)
                                       .arg(windowButtonName));
                     return result;
                 }
+                const bool windowWantContextMenu =
+                    params.value(QStringLiteral("context_menu")).toBool(false);
+                if (windowAction == QStringLiteral("context_menu"))
+                    windowButton = Qt::RightButton;
                 Qt::KeyboardModifiers windowModifiers = Qt::NoModifier;
                 QString windowBadModifier;
                 if (!mouseModifiersFromJson(
@@ -2299,27 +2586,184 @@ QJsonObject Server::act(const QJsonObject& params)
                 window->requestActivate();
                 QCoreApplication::processEvents(
                     QEventLoop::ExcludeUserInputEvents);
-                const int clicks =
-                    windowAction == QStringLiteral("dblclick") ? 2 : 1;
-                for (int i = 0; i < clicks; ++i) {
+                if (windowAction == QStringLiteral("press") ||
+                    windowAction == QStringLiteral("release")) {
+                    const bool press = windowAction == QStringLiteral("press");
+                    QWindow* current = windowGuard.data();
+                    if (!current)
+                        return staleTargetResult();
+                    if (press) {
+                        sendWindowMouse(current, QEvent::MouseMove, point,
+                                        Qt::NoButton, Qt::NoButton,
+                                        windowModifiers);
+                        current = windowGuard.data();
+                        if (!current)
+                            return staleTargetResult();
+                    }
+                    const Qt::MouseButtons held =
+                        press ? (heldButtons_ | windowButton)
+                              : (heldButtons_ & ~Qt::MouseButtons(windowButton));
+                    sendWindowMouse(current,
+                                    press ? QEvent::MouseButtonPress
+                                          : QEvent::MouseButtonRelease,
+                                    point, windowButton, held, windowModifiers);
+                    if (press)
+                        heldButtons_ |= windowButton;
+                    else
+                        heldButtons_ &= ~Qt::MouseButtons(windowButton);
+                    QCoreApplication::processEvents();
+                } else if (windowAction == QStringLiteral("drag")) {
+                    QPointF end = point;
+                    const QJsonValue to = params.value(QStringLiteral("to"));
+                    if (to.isObject() &&
+                        to.toObject().contains(QStringLiteral("x")) &&
+                        to.toObject().contains(QStringLiteral("y"))) {
+                        end = QPointF(
+                            to.toObject().value(QStringLiteral("x")).toDouble(),
+                            to.toObject().value(QStringLiteral("y")).toDouble());
+                    } else if (!to.isNull() && !to.isUndefined()) {
+                        // Locator form: the destination's scene centre, mapped
+                        // into this window's coordinates (the same mapping the
+                        // QML item drag uses).
+                        QWindow* current = windowGuard.data();
+                        if (!current)
+                            return staleTargetResult();
+                        QQuickWindow* destinationWindow = nullptr;
+                        QQuickItem* destinationItem = nullptr;
+                        QString resolveMessage;
+                        QJsonArray candidates;
+                        if (resolveQmlTarget(
+                                to, requestNth(params), &destinationWindow,
+                                &destinationItem, &resolveMessage, &candidates,
+                                params.value(QStringLiteral("include_hidden"))
+                                    .toBool(false))) {
+                            if (!destinationWindow || !destinationItem)
+                                return staleTargetResult();
+                            end = current->mapFromGlobal(
+                                destinationWindow->mapToGlobal(
+                                    destinationItem
+                                        ->mapToScene(
+                                            destinationItem->boundingRect()
+                                                .center())
+                                        .toPoint()));
+                        } else {
+                            QString widgetError;
+                            QWidget* destination =
+                                resolveTarget(to, &widgetError);
+                            if (!destination) {
+                                // Keep resolveQmlTarget's hidden/ambiguous
+                                // distinction and the candidate list.
+                                QJsonObject result;
+                                result.insert(
+                                    QStringLiteral("error"),
+                                    qmlResolveErrorCode(resolveMessage));
+                                result.insert(
+                                    QStringLiteral("message"),
+                                    resolveMessage.isEmpty() ? widgetError
+                                                             : resolveMessage);
+                                if (!candidates.isEmpty())
+                                    result.insert(QStringLiteral("candidates"),
+                                                  candidates);
+                                return result;
+                            }
+                            end = current->mapFromGlobal(
+                                destination->mapToGlobal(
+                                    destination->rect().center()));
+                        }
+                    }
+                    const int steps = 10;
+                    const int durationMs = dragDurationMs(params);
+                    QElapsedTimer dragClock;
+                    dragClock.start();
+                    QWindow* current = windowGuard.data();
+                    if (!current)
+                        return staleTargetResult();
+                    sendWindowMouse(current, QEvent::MouseButtonPress, point,
+                                    windowButton, heldButtons_ | windowButton,
+                                    windowModifiers);
+                    heldButtons_ |= windowButton;
+                    for (int step = 1; step <= steps; ++step) {
+                        paceDragStep(dragClock,
+                                     qint64(step) * durationMs / steps);
+                        current = windowGuard.data();
+                        if (!current)
+                            break;
+                        const QPointF at =
+                            point + (end - point) *
+                                        (qreal(step) / qreal(steps));
+                        sendWindowMouse(current, QEvent::MouseMove, at,
+                                        Qt::NoButton, heldButtons_,
+                                        windowModifiers);
+                    }
+                    const Qt::MouseButtons heldAfter =
+                        heldButtons_ & ~Qt::MouseButtons(windowButton);
+                    current = windowGuard.data();
+                    if (current) {
+                        sendWindowMouse(current, QEvent::MouseButtonRelease,
+                                        end, windowButton, heldAfter,
+                                        windowModifiers);
+                    }
+                    heldButtons_ = heldAfter;
+                    QCoreApplication::processEvents();
+                } else if (windowAction == QStringLiteral("hover")) {
                     QWindow* current = windowGuard.data();
                     if (!current)
                         return staleTargetResult();
                     sendWindowMouse(current, QEvent::MouseMove, point,
-                                    Qt::NoButton, Qt::NoButton, windowModifiers);
-                    current = windowGuard.data();
-                    if (!current)
-                        return staleTargetResult();
-                    sendWindowMouse(current, QEvent::MouseButtonPress, point,
-                                    windowButton, windowButton,
+                                    Qt::NoButton, Qt::NoButton,
                                     windowModifiers);
+                    QCoreApplication::processEvents();
                     current = windowGuard.data();
                     if (!current)
                         return staleTargetResult();
-                    sendWindowMouse(current, QEvent::MouseButtonRelease, point,
-                                    windowButton, Qt::NoButton, windowModifiers);
+                    QEvent leave(QEvent::Leave);
+                    QCoreApplication::sendEvent(current, &leave);
+                    QCoreApplication::processEvents();
+                } else if (windowAction == QStringLiteral("scroll")) {
+                    const QPoint angle(
+                        int(params.value(QStringLiteral("dx")).toDouble()),
+                        int(params.value(QStringLiteral("dy")).toDouble()));
+                    QWindow* current = windowGuard.data();
+                    if (!current)
+                        return staleTargetResult();
+                    sendWindowWheel(current, point, angle, windowModifiers);
+                    QCoreApplication::processEvents();
+                } else if (windowAction == QStringLiteral("context_menu")) {
+                    if (!sendWindowContextMenuClick(windowGuard, point,
+                                                    heldButtons_,
+                                                    windowModifiers))
+                        return staleTargetResult();
+                } else {
+                    const int clicks =
+                        windowAction == QStringLiteral("dblclick") ? 2 : 1;
+                    for (int i = 0; i < clicks; ++i) {
+                        QWindow* current = windowGuard.data();
+                        if (!current)
+                            return staleTargetResult();
+                        sendWindowMouse(current, QEvent::MouseMove, point,
+                                        Qt::NoButton, Qt::NoButton,
+                                        windowModifiers);
+                        current = windowGuard.data();
+                        if (!current)
+                            return staleTargetResult();
+                        sendWindowMouse(current, QEvent::MouseButtonPress,
+                                        point, windowButton, windowButton,
+                                        windowModifiers);
+                        current = windowGuard.data();
+                        if (!current)
+                            return staleTargetResult();
+                        sendWindowMouse(current, QEvent::MouseButtonRelease,
+                                        point, windowButton, Qt::NoButton,
+                                        windowModifiers);
+                    }
+                    QCoreApplication::processEvents();
+                    if (windowWantContextMenu) {
+                        if (!sendWindowContextMenuClick(windowGuard, point,
+                                                        heldButtons_,
+                                                        windowModifiers))
+                            return staleTargetResult();
+                    }
                 }
-                QCoreApplication::processEvents();
                 QWindow* current = windowGuard.data();
                 if (!current)
                     return staleTargetResult();
@@ -2342,6 +2786,11 @@ QJsonObject Server::act(const QJsonObject& params)
                 result.insert(QStringLiteral("action"), windowAction);
                 result.insert(QStringLiteral("dispatched"), true);
                 result.insert(QStringLiteral("input"), QStringLiteral("mouse"));
+                result.insert(QStringLiteral("mouse"),
+                              mouseSummary(windowButton, heldButtons_,
+                                           windowModifiers));
+                result.insert(QStringLiteral("held_buttons"),
+                              heldButtonsToJson(heldButtons_));
                 result.insert(QStringLiteral("resolved"), resolved);
                 return result;
             }
@@ -2351,7 +2800,9 @@ QJsonObject Server::act(const QJsonObject& params)
                               QStringLiteral("E_INVALID_ARGUMENT"));
                 result.insert(QStringLiteral("message"),
                               QStringLiteral("window targets support key, click, "
-                                             "dblclick, minimize, restore, and "
+                                             "dblclick, press, release, drag, "
+                                             "hover, scroll, context_menu, "
+                                             "minimize, restore, and "
                                              "set_geometry"));
                 return result;
             }
@@ -2435,11 +2886,7 @@ QJsonObject Server::act(const QJsonObject& params)
         QJsonObject result;
         result.insert(
             QStringLiteral("error"),
-            qmlError.contains(QStringLiteral("all are hidden"))
-                ? QStringLiteral("E_HIDDEN")
-                : (qmlError.contains(QStringLiteral("provide nth"))
-                       ? QStringLiteral("E_AMBIGUOUS")
-                       : QStringLiteral("E_NOT_FOUND")));
+            qmlResolveErrorCode(qmlError));
         result.insert(QStringLiteral("message"), qmlError);
         if (!qmlCandidateList.isEmpty())
             result.insert(QStringLiteral("candidates"), qmlCandidateList);
@@ -2452,11 +2899,7 @@ QJsonObject Server::act(const QJsonObject& params)
         QJsonObject result;
         result.insert(
             QStringLiteral("error"),
-            qmlError.contains(QStringLiteral("all are hidden"))
-                ? QStringLiteral("E_HIDDEN")
-                : (qmlError.contains(QStringLiteral("provide nth"))
-                       ? QStringLiteral("E_AMBIGUOUS")
-                       : QStringLiteral("E_NOT_FOUND")));
+            qmlResolveErrorCode(qmlError));
         result.insert(QStringLiteral("message"), qmlError);
         if (!qmlCandidateList.isEmpty())
             result.insert(QStringLiteral("candidates"), qmlCandidateList);
@@ -2525,6 +2968,9 @@ QJsonObject Server::act(const QJsonObject& params)
     }
 
     QString typeTextAfter;
+    bool didDrop = false;
+    bool dropAccepted = false;
+    QStringList dropPaths;
     // Identity is captured before anything is dispatched: after a dispatch the
     // widget may be gone, and reading its meta-object or objectName would be a
     // use-after-free.
@@ -2754,11 +3200,14 @@ QJsonObject Server::act(const QJsonObject& params)
             end = current->mapFromGlobal(
                 destination->mapToGlobal(destination->rect().center()));
         }
-        const QPoint startGlobal = current->mapToGlobal(start);
         const int steps = 5;
+        const int durationMs = dragDurationMs(params);
+        QElapsedTimer dragClock;
+        dragClock.start();
         sendWidgetMouse(current, QEvent::MouseButtonPress, start, button,
                         button, modifiers);
         for (int step = 1; step <= steps; ++step) {
+            paceDragStep(dragClock, qint64(step) * durationMs / steps);
             current = widgetGuard.data();
             if (!current)
                 break;
@@ -2811,12 +3260,19 @@ QJsonObject Server::act(const QJsonObject& params)
             QApplication::sendEvent(target, &release);
         }
     } else if (action == QStringLiteral("scroll")) {
-        QWidget* target = widgetGuard.data();
+        QWidget* current = widgetGuard.data();
+        if (!current)
+            return staleTargetResult();
+        // `position` selects the widget under the pointer, exactly as it does
+        // for a click; the wheel event is delivered there in its own
+        // coordinates. Without a position the widget centre is used.
+        QWidget* target = nullptr;
+        QPoint local;
+        resolvePoint(current, &target, &local);
         if (!target)
             return staleTargetResult();
         const QPoint angle(int(params.value(QStringLiteral("dx")).toDouble()),
                            int(params.value(QStringLiteral("dy")).toDouble()));
-        const QPoint local(target->width() / 2, target->height() / 2);
         const QPoint global = target->mapToGlobal(local);
         // pixelDelta stays empty: callers pass angle deltas, and widgets that
         // prefer pixels (touchpads) fall back to angleDelta.
@@ -2824,39 +3280,63 @@ QJsonObject Server::act(const QJsonObject& params)
                           Qt::NoButton, modifiers, Qt::NoScrollPhase, false);
         QApplication::sendEvent(target, &event);
     } else if (action == QStringLiteral("hover")) {
-        QWidget* target = widgetGuard.data();
-        if (!target)
-            return staleTargetResult();
-        const QPoint local(target->width() / 2, target->height() / 2);
         // Enter/Leave are what widgets override for hover feedback; the
         // QHoverEvent family is what styles and tooltips read. A widget with
         // setMouseTracking(true) additionally expects a plain MouseMove, which
-        // is what a real pointer sends while it moves over the widget. Each
-        // event goes out only while the widget is still alive: the previous one
-        // may have destroyed it, and the next send would be a use-after-free
-        // inside Qt's event dispatch.
-        sendWidgetEnterEvent(target, local);
-        target = widgetGuard.data();
-        if (!target)
+        // is what a real pointer sends while it moves over the widget. The
+        // point is re-resolved before every event: `position` may land on a
+        // child, and the previous handler may have deleted that child while
+        // the addressed widget survived.
+        auto resolveHover = [&](QWidget** outTarget, QPoint* outLocal) -> bool {
+            QWidget* current = widgetGuard.data();
+            if (!current)
+                return false;
+            resolvePoint(current, outTarget, outLocal);
+            return *outTarget != nullptr;
+        };
+        QWidget* hoverTarget = nullptr;
+        QPoint hoverLocal;
+        if (!resolveHover(&hoverTarget, &hoverLocal))
             return staleTargetResult();
-        sendWidgetHoverEvent(target, QEvent::HoverEnter, local, local, modifiers);
-        target = widgetGuard.data();
-        if (!target)
+        sendWidgetEnterEvent(hoverTarget, hoverLocal);
+        if (!resolveHover(&hoverTarget, &hoverLocal))
             return staleTargetResult();
-        sendWidgetHoverEvent(target, QEvent::HoverMove, local, local, modifiers);
-        target = widgetGuard.data();
-        if (!target)
+        sendWidgetHoverEvent(hoverTarget, QEvent::HoverEnter, hoverLocal,
+                             hoverLocal, modifiers);
+        if (!resolveHover(&hoverTarget, &hoverLocal))
             return staleTargetResult();
-        sendWidgetMouse(target, QEvent::MouseMove, local, Qt::NoButton,
-                        Qt::NoButton, modifiers);
-        target = widgetGuard.data();
-        if (!target)
+        sendWidgetHoverEvent(hoverTarget, QEvent::HoverMove, hoverLocal,
+                             hoverLocal, modifiers);
+        if (!resolveHover(&hoverTarget, &hoverLocal))
             return staleTargetResult();
-        sendWidgetHoverEvent(target, QEvent::HoverLeave, local, local, modifiers);
-        target = widgetGuard.data();
-        if (!target)
+        sendWidgetMouse(hoverTarget, QEvent::MouseMove, hoverLocal,
+                        Qt::NoButton, Qt::NoButton, modifiers);
+        if (!resolveHover(&hoverTarget, &hoverLocal))
             return staleTargetResult();
-        sendWidgetLeaveEvent(target);
+        sendWidgetHoverEvent(hoverTarget, QEvent::HoverLeave, hoverLocal,
+                             hoverLocal, modifiers);
+        if (!resolveHover(&hoverTarget, &hoverLocal))
+            return staleTargetResult();
+        sendWidgetLeaveEvent(hoverTarget);
+    } else if (action == QStringLiteral("drop")) {
+        QWidget* current = widgetGuard.data();
+        if (!current)
+            return staleTargetResult();
+        QWidget* dropTarget = nullptr;
+        QPoint dropLocal;
+        resolvePoint(current, &dropTarget, &dropLocal);
+        if (!dropTarget)
+            return staleTargetResult();
+        DropPayload payload;
+        QJsonObject dropError;
+        if (!buildDropPayload(params, &payload, &dropError))
+            return dropError;
+        const QPointer<QWidget> targetGuard(dropTarget);
+        if (!sendWidgetDrop(targetGuard, dropLocal, payload.mimeData,
+                            Qt::LeftButton, modifiers, &dropAccepted))
+            return staleTargetResult();
+        dropPaths = payload.paths;
+        didDrop = true;
     } else {
         QJsonObject result;
         result.insert(QStringLiteral("error"), QStringLiteral("E_NOT_IMPLEMENTED"));
@@ -2886,17 +3366,14 @@ QJsonObject Server::act(const QJsonObject& params)
     if (action == QStringLiteral("type"))
         result.insert(QStringLiteral("text_after"), typeTextAfter);
     result.insert(QStringLiteral("resolved"), resolved);
-    result.insert(QStringLiteral("mouse"),
-                  mouseSummary(button, heldButtons_, modifiers));
-    QJsonArray held;
-    const Qt::MouseButton allButtons[] = {Qt::LeftButton, Qt::RightButton,
-                                          Qt::MiddleButton, Qt::BackButton,
-                                          Qt::ForwardButton};
-    for (Qt::MouseButton candidate : allButtons) {
-        if (heldButtons_ & candidate)
-            held.append(mouseButtonName(candidate));
+    if (didDrop) {
+        addDropResult(&result, dropAccepted, dropPaths);
+    } else {
+        result.insert(QStringLiteral("mouse"),
+                      mouseSummary(button, heldButtons_, modifiers));
+        result.insert(QStringLiteral("held_buttons"),
+                      heldButtonsToJson(heldButtons_));
     }
-    result.insert(QStringLiteral("held_buttons"), held);
     if (wantContextMenu &&
         (action == QStringLiteral("click") ||
          action == QStringLiteral("dblclick") ||
@@ -3927,11 +4404,7 @@ QJsonObject Server::get(const QJsonObject& params)
         QJsonObject result;
         result.insert(
             QStringLiteral("error"),
-            qmlError.contains(QStringLiteral("all are hidden"))
-                ? QStringLiteral("E_HIDDEN")
-                : (qmlError.contains(QStringLiteral("provide nth"))
-                       ? QStringLiteral("E_AMBIGUOUS")
-                       : QStringLiteral("E_NOT_FOUND")));
+            qmlResolveErrorCode(qmlError));
         result.insert(QStringLiteral("message"), qmlError);
         if (!qmlCandidateList.isEmpty())
             result.insert(QStringLiteral("candidates"), qmlCandidateList);
@@ -4079,11 +4552,7 @@ QJsonObject Server::setProperty(const QJsonObject& params)
         QJsonObject result;
         result.insert(
             QStringLiteral("error"),
-            qmlError.contains(QStringLiteral("all are hidden"))
-                ? QStringLiteral("E_HIDDEN")
-                : (qmlError.contains(QStringLiteral("provide nth"))
-                       ? QStringLiteral("E_AMBIGUOUS")
-                       : QStringLiteral("E_NOT_FOUND")));
+            qmlResolveErrorCode(qmlError));
         result.insert(QStringLiteral("message"), qmlError);
         if (!qmlCandidateList.isEmpty())
             result.insert(QStringLiteral("candidates"), qmlCandidateList);
@@ -4334,9 +4803,7 @@ QJsonObject Server::call(const QJsonObject& params)
             QJsonObject result;
             result.insert(
                 QStringLiteral("error"),
-                qmlError.contains(QStringLiteral("all are hidden"))
-                    ? QStringLiteral("E_HIDDEN")
-                    : QStringLiteral("E_NOT_FOUND"));
+                qmlResolveErrorCode(qmlError));
             result.insert(QStringLiteral("message"),
                           qmlError.isEmpty()
                               ? QStringLiteral("no QML item matches target")
@@ -5496,6 +5963,335 @@ QJsonObject Server::virtualItem(const QString& id,
     return item;
 }
 
+// Dispatch the mouse/drop surface for one QML item. It resolves the item from
+// the stored id, then owns the scene-point conversion, the event sequence and
+// the result shape for every input action listed in the whitelist.
+QJsonObject Server::actQmlItem(const VirtualRef& ref, const QString& id,
+                               const QJsonObject& params,
+                               const QmlItemAction& request)
+{
+    const QString& action = request.action;
+    const Qt::MouseButton button = request.button;
+    const Qt::KeyboardModifiers modifiers = request.modifiers;
+    const bool wantContextMenu = request.wantContextMenu;
+    const int settleMs = request.settleMs;
+    auto* item = qobject_cast<QQuickItem*>(ref.qmlObject.data());
+    auto* window = qobject_cast<QQuickWindow*>(ref.windowOwner.data());
+    if (item && !item->isVisible() &&
+        !params.value(QStringLiteral("include_hidden")).toBool(false)) {
+        QJsonObject result;
+        result.insert(QStringLiteral("error"), QStringLiteral("E_HIDDEN"));
+        result.insert(QStringLiteral("message"),
+                      QStringLiteral("QML target is hidden; pass "
+                                     "include_hidden=true to override"));
+        return result;
+    }
+    if (!item || !window) {
+        QJsonObject result;
+        result.insert(QStringLiteral("error"), QStringLiteral("E_STALE_ID"));
+        result.insert(QStringLiteral("message"),
+                      QStringLiteral("QML item is gone"));
+        return result;
+    }
+    window->requestActivate();
+    QQuickItem* clickItem = item;
+    for (QQuickItem* candidate = item; candidate;
+         candidate = candidate->parentItem()) {
+        if ((candidate->acceptedMouseButtons() & Qt::LeftButton) ||
+            candidate->inherits("QQuickAbstractButton") ||
+            candidate->inherits("QQuickMouseArea")) {
+            clickItem = candidate;
+            break;
+        }
+    }
+    // Resolve the event point: the caller's element-relative `position`,
+    // or the item's centre. The ancestor `clickItem` is only used for
+    // focus: in Qt Quick a visible Item often has a *sibling* MouseArea,
+    // so walking to an accepting ancestor would both miss that sibling and
+    // move the click to an unrelated container center.
+    const QJsonObject positionObject =
+        params.value(QStringLiteral("position")).toObject();
+    const bool hasPosition = !positionObject.isEmpty();
+    const QRectF sourceRect = item->boundingRect();
+    const QPointF point =
+        hasPosition
+            ? item->mapToScene(
+                  QPointF(positionObject.value(QStringLiteral("x"))
+                              .toDouble(),
+                          positionObject.value(QStringLiteral("y"))
+                              .toDouble()))
+            : (sourceRect.width() > 0 && sourceRect.height() > 0)
+                  ? item->mapToScene(sourceRect.center())
+                  : clickItem->mapToScene(
+                        clickItem->boundingRect().center());
+    const QJsonObject observedBefore = propertySnapshot(item);
+    QPointF sceneEnd = point;
+    bool dropAccepted = false;
+    QStringList dropPaths;
+    if (action != QStringLiteral("hover") &&
+        action != QStringLiteral("scroll") &&
+        action != QStringLiteral("drop")) {
+        clickItem->forceActiveFocus();
+    }
+    if (action == QStringLiteral("press") ||
+        action == QStringLiteral("release")) {
+        // A press/release pair is deliberately split across calls: a held
+        // button must survive the call, and the matching release clears the
+        // bit. The same QPointer-style re-read applies because press
+        // handlers can destroy the window.
+        const bool press = action == QStringLiteral("press");
+        QQuickWindow* liveWindow =
+            qobject_cast<QQuickWindow*>(ref.windowOwner.data());
+        if (!liveWindow)
+            return staleTargetResult();
+        if (press) {
+            sendWindowMouse(liveWindow, QEvent::MouseMove, point,
+                            Qt::NoButton, Qt::NoButton, modifiers);
+            QCoreApplication::processEvents();
+            liveWindow =
+                qobject_cast<QQuickWindow*>(ref.windowOwner.data());
+            if (!liveWindow)
+                return staleTargetResult();
+        }
+        const Qt::MouseButtons held =
+            press ? (heldButtons_ | button)
+                  : (heldButtons_ & ~Qt::MouseButtons(button));
+        sendWindowMouse(liveWindow,
+                        press ? QEvent::MouseButtonPress
+                              : QEvent::MouseButtonRelease,
+                        point, button, held, modifiers);
+        if (press)
+            heldButtons_ |= button;
+        else
+            heldButtons_ &= ~Qt::MouseButtons(button);
+        QCoreApplication::processEvents();
+    } else if (action == QStringLiteral("drag")) {
+        // `to` is element-relative (the target item's own coordinates) or
+        // a locator whose centre is the destination, matching the QWidget
+        // path. The end point is resolved before the press and kept in
+        // scene coordinates: the item moves during the gesture, so mapping
+        // each step through the live item would curve the pointer path.
+        QPointF end = point;
+        const QJsonValue to = params.value(QStringLiteral("to"));
+        const QJsonObject toObject = to.toObject();
+        if (toObject.contains(QStringLiteral("x")) &&
+            toObject.contains(QStringLiteral("y"))) {
+            end = item->mapToScene(
+                QPointF(toObject.value(QStringLiteral("x")).toDouble(),
+                        toObject.value(QStringLiteral("y")).toDouble()));
+        } else if (!to.isNull() && !to.isUndefined()) {
+            QQuickWindow* destinationWindow = nullptr;
+            QQuickItem* destinationItem = nullptr;
+            QString resolveMessage;
+            QJsonArray candidates;
+            if (resolveQmlTarget(
+                    to, requestNth(params), &destinationWindow,
+                    &destinationItem, &resolveMessage, &candidates,
+                    params.value(QStringLiteral("include_hidden"))
+                        .toBool(false))) {
+                // The destination may live in another window: go through
+                // screen coordinates so the end point stays correct.
+                QQuickWindow* liveWindow = qobject_cast<QQuickWindow*>(
+                    ref.windowOwner.data());
+                if (!liveWindow || !destinationWindow)
+                    return staleTargetResult();
+                end = liveWindow->mapFromGlobal(
+                    destinationWindow->mapToGlobal(
+                        destinationItem
+                            ->mapToScene(
+                                destinationItem->boundingRect().center())
+                            .toPoint()));
+            } else {
+                QString widgetError;
+                QWidget* destination = resolveTarget(to, &widgetError);
+                QQuickWindow* liveWindow = qobject_cast<QQuickWindow*>(
+                    ref.windowOwner.data());
+                if (!destination || !liveWindow) {
+                    // Keep resolveQmlTarget's distinction between a hidden
+                    // match and an ambiguous one; the candidate list is what
+                    // lets the caller recover with nth.
+                    QJsonObject result;
+                    result.insert(QStringLiteral("error"),
+                                  qmlResolveErrorCode(resolveMessage));
+                    result.insert(QStringLiteral("message"),
+                                  resolveMessage.isEmpty()
+                                      ? widgetError
+                                      : resolveMessage);
+                    if (!candidates.isEmpty())
+                        result.insert(QStringLiteral("candidates"),
+                                      candidates);
+                    return result;
+                }
+                end = liveWindow->mapFromGlobal(
+                    destination->mapToGlobal(
+                        destination->rect().center()));
+            }
+        }
+        const int steps = 10;
+        const int durationMs = dragDurationMs(params);
+        QElapsedTimer dragClock;
+        dragClock.start();
+        sceneEnd = end;
+        QQuickWindow* liveWindow =
+            qobject_cast<QQuickWindow*>(ref.windowOwner.data());
+        if (!liveWindow)
+            return staleTargetResult();
+        sendWindowMouse(liveWindow, QEvent::MouseButtonPress, point,
+                        button, heldButtons_ | button, modifiers);
+        heldButtons_ |= button;
+        QCoreApplication::processEvents();
+        for (int step = 1; step <= steps; ++step) {
+            paceDragStep(dragClock,
+                         qint64(step) * durationMs / steps);
+            liveWindow =
+                qobject_cast<QQuickWindow*>(ref.windowOwner.data());
+            if (!liveWindow)
+                break;
+            const QPointF at =
+                point + (end - point) * (qreal(step) / qreal(steps));
+            sendWindowMouse(liveWindow, QEvent::MouseMove, at,
+                            Qt::NoButton, heldButtons_, modifiers);
+            QCoreApplication::processEvents();
+        }
+        const Qt::MouseButtons heldAfter =
+            heldButtons_ & ~Qt::MouseButtons(button);
+        liveWindow = qobject_cast<QQuickWindow*>(ref.windowOwner.data());
+        heldButtons_ = heldAfter;
+        if (!liveWindow)
+            return staleTargetResult();
+        sendWindowMouse(liveWindow, QEvent::MouseButtonRelease, end,
+                        button, heldAfter, modifiers);
+        QCoreApplication::processEvents();
+    } else if (action == QStringLiteral("hover")) {
+        // Qt Quick turns a pointer move into the hover enter/move family
+        // for items that accept hover, and QEvent::Leave is the event
+        // QQuickWindow uses to clear the hovered item. Every step re-reads
+        // the owner: a hover handler can destroy the window.
+        QQuickWindow* liveWindow =
+            qobject_cast<QQuickWindow*>(ref.windowOwner.data());
+        if (!liveWindow)
+            return staleTargetResult();
+        sendWindowMouse(liveWindow, QEvent::MouseMove, point,
+                        Qt::NoButton, Qt::NoButton, modifiers);
+        QCoreApplication::processEvents();
+        liveWindow = qobject_cast<QQuickWindow*>(ref.windowOwner.data());
+        if (!liveWindow)
+            return staleTargetResult();
+        QEvent leave(QEvent::Leave);
+        QCoreApplication::sendEvent(liveWindow, &leave);
+        QCoreApplication::processEvents();
+    } else if (action == QStringLiteral("scroll")) {
+        const QPoint angle(
+            int(params.value(QStringLiteral("dx")).toDouble()),
+            int(params.value(QStringLiteral("dy")).toDouble()));
+        QQuickWindow* liveWindow =
+            qobject_cast<QQuickWindow*>(ref.windowOwner.data());
+        if (!liveWindow)
+            return staleTargetResult();
+        sendWindowWheel(liveWindow, point, angle, modifiers);
+        QCoreApplication::processEvents();
+    } else if (action == QStringLiteral("drop")) {
+        // The QML item is only the addressing handle: the drop events go to
+        // the window at the item's point, and Qt Quick routes them to the
+        // DropArea (or dropEvent handler) under that point.
+        DropPayload payload;
+        QJsonObject dropError;
+        if (!buildDropPayload(params, &payload, &dropError))
+            return dropError;
+        QPointer<QWindow> guard(
+            qobject_cast<QWindow*>(ref.windowOwner.data()));
+        if (!guard ||
+            !sendWindowDrop(guard, point, payload.mimeData,
+                            Qt::LeftButton, modifiers, &dropAccepted))
+            return staleTargetResult();
+        dropPaths = payload.paths;
+    } else if (action == QStringLiteral("context_menu")) {
+        // A QML menu is a right click, so force the right button whatever
+        // `button` says.
+        QPointer<QWindow> guard(
+            qobject_cast<QWindow*>(ref.windowOwner.data()));
+        if (!sendWindowContextMenuClick(guard, point, heldButtons_,
+                                        modifiers))
+            return staleTargetResult();
+    } else {
+        const int clicks = action == QStringLiteral("dblclick") ? 2 : 1;
+        for (int i = 0; i < clicks; ++i) {
+            // A click can close the window it was sent to (a QML popup
+            // that destroys itself), so re-read the owner instead of
+            // reusing the pointer across events.
+            QQuickWindow* liveWindow =
+                qobject_cast<QQuickWindow*>(ref.windowOwner.data());
+            if (!liveWindow)
+                break;
+            sendWindowMouse(liveWindow, QEvent::MouseMove, point,
+                            Qt::NoButton, Qt::NoButton, modifiers);
+            QCoreApplication::processEvents();
+            liveWindow =
+                qobject_cast<QQuickWindow*>(ref.windowOwner.data());
+            if (!liveWindow)
+                break;
+            sendWindowMouse(liveWindow, QEvent::MouseButtonPress, point,
+                            button, button, modifiers);
+            QCoreApplication::processEvents();
+            liveWindow =
+                qobject_cast<QQuickWindow*>(ref.windowOwner.data());
+            if (!liveWindow)
+                break;
+            sendWindowMouse(liveWindow, QEvent::MouseButtonRelease, point,
+                            button, Qt::NoButton, modifiers);
+            QCoreApplication::processEvents();
+        }
+        if (wantContextMenu) {
+            QPointer<QWindow> guard(
+                qobject_cast<QWindow*>(ref.windowOwner.data()));
+            if (!guard ||
+                !sendWindowContextMenuClick(guard, point, heldButtons_,
+                                            modifiers))
+                return staleTargetResult();
+        }
+    }
+    const int settledMs = settlePump(settleMs);
+    QJsonObject resolved;
+    resolved.insert(QStringLiteral("id"), id);
+    resolved.insert(QStringLiteral("class"), ref.className);
+    resolved.insert(QStringLiteral("virtual"), true);
+    // Echo the converted scene point (and the drag end) so an
+    // element-relative position is inspectable, not just inferred from the
+    // effect it had on the target.
+    resolved.insert(QStringLiteral("point"), QJsonObject{
+        {QStringLiteral("x"), point.x()},
+        {QStringLiteral("y"), point.y()}});
+    if (action == QStringLiteral("drag")) {
+        resolved.insert(QStringLiteral("to"), QJsonObject{
+            {QStringLiteral("x"), sceneEnd.x()},
+            {QStringLiteral("y"), sceneEnd.y()}});
+    }
+    QJsonObject observed = resolved;
+    if (QObject* observedObject = ref.qmlObject.data())
+        addObservedChanges(&observed, observedObject, observedBefore);
+    QJsonObject result;
+    result.insert(QStringLiteral("ok"), true);
+    result.insert(QStringLiteral("action"), action);
+    result.insert(QStringLiteral("dispatched"), true);
+    if (action != QStringLiteral("drop"))
+        result.insert(QStringLiteral("input"), QStringLiteral("mouse"));
+    if (action == QStringLiteral("drop")) {
+        addDropResult(&result, dropAccepted, dropPaths);
+    } else {
+        const Qt::MouseButton reportedButton =
+            action == QStringLiteral("context_menu") ? Qt::RightButton
+                                                     : button;
+        result.insert(QStringLiteral("mouse"),
+                      mouseSummary(reportedButton, heldButtons_, modifiers));
+        result.insert(QStringLiteral("held_buttons"),
+                      heldButtonsToJson(heldButtons_));
+    }
+    result.insert(QStringLiteral("settled_ms"), settledMs);
+    result.insert(QStringLiteral("resolved"), resolved);
+    result.insert(QStringLiteral("observed"), observed);
+    return result;
+}
+
 QJsonObject Server::actVirtual(const QJsonObject& params, const QString& id)
 {
     const auto it = virtuals_.constFind(id);
@@ -5549,16 +6345,52 @@ QJsonObject Server::actVirtual(const QJsonObject& params, const QString& id)
     const bool wantContextMenu =
         params.value(QStringLiteral("context_menu")).toBool(false);
     const QString action = params.value(QStringLiteral("action")).toString();
-    if (action != QStringLiteral("click") &&
-        action != QStringLiteral("dblclick") &&
-        action != QStringLiteral("context_menu") &&
-        action != QStringLiteral("key") &&
-        action != QStringLiteral("type")) {
+    const bool qmlItem = ref.kind == QStringLiteral("qml_item");
+    const bool baseAction = action == QStringLiteral("click") ||
+                            action == QStringLiteral("dblclick") ||
+                            action == QStringLiteral("context_menu") ||
+                            action == QStringLiteral("key") ||
+                            action == QStringLiteral("type");
+    const bool qmlMouseAction =
+        qmlItem && (action == QStringLiteral("press") ||
+                    action == QStringLiteral("release") ||
+                    action == QStringLiteral("drag") ||
+                    action == QStringLiteral("hover") ||
+                    action == QStringLiteral("scroll") ||
+                    action == QStringLiteral("drop"));
+    if (!baseAction && !qmlMouseAction) {
         QJsonObject result;
         result.insert(QStringLiteral("error"), QStringLiteral("E_NOT_IMPLEMENTED"));
         result.insert(QStringLiteral("message"),
-                      QStringLiteral("only click/dblclick/context_menu/key/type "
-                                     "work on virtual items"));
+                      QStringLiteral("widget-backed virtual items support "
+                                     "click/dblclick/context_menu; QML items "
+                                     "also support "
+                                     "key/type/press/release/drag/hover/scroll/"
+                                     "drop (focus is QWidget-only)"));
+        return result;
+    }
+    // `position` and key/type are not implemented for widget-backed virtual
+    // items: reject them explicitly instead of ignoring the point or turning
+    // key/type into a click on the item.
+    if (!qmlItem &&
+        !params.value(QStringLiteral("position")).toObject().isEmpty()) {
+        QJsonObject result;
+        result.insert(QStringLiteral("error"),
+                      QStringLiteral("E_INVALID_ARGUMENT"));
+        result.insert(QStringLiteral("message"),
+                      QStringLiteral("position is not supported for "
+                                     "widget-backed virtual items; target the "
+                                     "owning widget instead"));
+        return result;
+    }
+    if (!qmlItem && (action == QStringLiteral("key") ||
+                     action == QStringLiteral("type"))) {
+        QJsonObject result;
+        result.insert(QStringLiteral("error"), QStringLiteral("E_NOT_IMPLEMENTED"));
+        result.insert(QStringLiteral("message"),
+                      QStringLiteral("key/type are not implemented for "
+                                     "widget-backed virtual items; use click or "
+                                     "target the owning widget"));
         return result;
     }
     const int settleMs = params.value(QStringLiteral("settle_ms")).toInt(0);
@@ -5686,88 +6518,9 @@ QJsonObject Server::actVirtual(const QJsonObject& params, const QString& id)
     }
     if (ref.kind == QStringLiteral("qml_item") &&
         !ref.windowOwner.isNull()) {
-        auto* item = qobject_cast<QQuickItem*>(ref.qmlObject.data());
-        auto* window = qobject_cast<QQuickWindow*>(ref.windowOwner.data());
-        if (item && !item->isVisible() &&
-            !params.value(QStringLiteral("include_hidden")).toBool(false)) {
-            QJsonObject result;
-            result.insert(QStringLiteral("error"), QStringLiteral("E_HIDDEN"));
-            result.insert(QStringLiteral("message"),
-                          QStringLiteral("QML target is hidden; pass "
-                                         "include_hidden=true to override"));
-            return result;
-        }
-        if (!item || !window) {
-            QJsonObject result;
-            result.insert(QStringLiteral("error"), QStringLiteral("E_STALE_ID"));
-            result.insert(QStringLiteral("message"),
-                          QStringLiteral("QML item is gone"));
-            return result;
-        }
-        window->requestActivate();
-        QQuickItem* clickItem = item;
-        for (QQuickItem* candidate = item; candidate;
-             candidate = candidate->parentItem()) {
-            if ((candidate->acceptedMouseButtons() & Qt::LeftButton) ||
-                candidate->inherits("QQuickAbstractButton") ||
-                candidate->inherits("QQuickMouseArea")) {
-                clickItem = candidate;
-                break;
-            }
-        }
-        // Keep the event at the requested item's center. The ancestor is only
-        // used for focus: in Qt Quick a visible Item often has a *sibling*
-        // MouseArea, so walking to an accepting ancestor would both miss that
-        // sibling and move the click to an unrelated container center.
-        const QRectF sourceRect = item->boundingRect();
-        const QPointF point =
-            (sourceRect.width() > 0 && sourceRect.height() > 0)
-                ? item->mapToScene(sourceRect.center())
-                : clickItem->mapToScene(clickItem->boundingRect().center());
-        const int clicks = action == QStringLiteral("dblclick") ? 2 : 1;
-        const QJsonObject observedBefore = propertySnapshot(item);
-        clickItem->forceActiveFocus();
-        for (int i = 0; i < clicks; ++i) {
-            // A click can close the window it was sent to (a QML popup that
-            // destroys itself), so re-read the owner instead of reusing the
-            // pointer across events.
-            QQuickWindow* liveWindow =
-                qobject_cast<QQuickWindow*>(ref.windowOwner.data());
-            if (!liveWindow)
-                break;
-            sendWindowMouse(liveWindow, QEvent::MouseMove, point,
-                            Qt::NoButton, Qt::NoButton, modifiers);
-            QCoreApplication::processEvents();
-            liveWindow = qobject_cast<QQuickWindow*>(ref.windowOwner.data());
-            if (!liveWindow)
-                break;
-            sendWindowMouse(liveWindow, QEvent::MouseButtonPress, point,
-                            button, button, modifiers);
-            QCoreApplication::processEvents();
-            liveWindow = qobject_cast<QQuickWindow*>(ref.windowOwner.data());
-            if (!liveWindow)
-                break;
-            sendWindowMouse(liveWindow, QEvent::MouseButtonRelease, point,
-                            button, Qt::NoButton, modifiers);
-            QCoreApplication::processEvents();
-        }
-        const int settledMs = settlePump(settleMs);
-        QJsonObject resolved;
-        resolved.insert(QStringLiteral("id"), id);
-        resolved.insert(QStringLiteral("class"), ref.className);
-        resolved.insert(QStringLiteral("virtual"), true);
-        QJsonObject observed = resolved;
-        if (QObject* observedObject = ref.qmlObject.data())
-            addObservedChanges(&observed, observedObject, observedBefore);
-        QJsonObject result;
-        result.insert(QStringLiteral("ok"), true);
-        result.insert(QStringLiteral("action"), action);
-        result.insert(QStringLiteral("dispatched"), true);
-        result.insert(QStringLiteral("input"), QStringLiteral("mouse"));
-        result.insert(QStringLiteral("settled_ms"), settledMs);
-        result.insert(QStringLiteral("resolved"), resolved);
-        result.insert(QStringLiteral("observed"), observed);
-        return result;
+        const QmlItemAction request{action, button, modifiers, wantContextMenu,
+                                    settleMs};
+        return actQmlItem(ref, id, params, request);
     }
     if (ref.kind == QStringLiteral("spin_button")) {
         if (auto* spin = qobject_cast<QSpinBox*>(ref.owner.data())) {

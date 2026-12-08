@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from qt_commander import ops
@@ -67,6 +69,26 @@ async def test_act_accepts_the_new_actions():
         session = _RecordingSession()
         await ops.act(session, "w1.2", action)
         assert session.calls[0][1]["action"] == action
+
+
+@pytest.mark.asyncio
+async def test_act_passes_drop_paths():
+    assert "drop" in ops.ACTIONS
+    session = _RecordingSession()
+    path = os.path.abspath("payload.txt")
+    await ops.act(session, "w1.2", "drop", paths=[path])
+    method, params = session.calls[0]
+    assert method == "act"
+    assert params["action"] == "drop"
+    assert params["paths"] == [path]
+
+
+@pytest.mark.asyncio
+async def test_act_drop_requires_absolute_paths():
+    session = _RecordingSession()
+    with pytest.raises(ValueError, match="absolute"):
+        await ops.act(session, "w1.2", "drop", paths=["relative.txt"])
+    assert session.calls == []
 
 
 def test_defaults_are_unobtrusive():

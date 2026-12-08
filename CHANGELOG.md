@@ -12,6 +12,60 @@ a heading here always matches a tag after the release.
 Before 0.9.0 the project was installed from source only; the `v0.x` git tags
 below are pre-PyPI milestones and are kept for history.
 
+## [0.11.0] — 2026-12-08
+
+### Added
+
+- `qt_act(action="drop", paths=[...])`: synthetic target-side file drag and
+  drop. It delivers DragEnter/DragMove/Drop with `text/uri-list` URLs to a
+  QWidget, QML item or QML window — the sequence a file-manager drop produces.
+  The source-side OS drag loop is not driven, so `accepted` reports what the
+  target did with the drop. Covered by both e2e scripts.
+- `qt_act`'s `duration_ms` now paces drag move steps (it was accepted and
+  ignored): the GUI thread pumps events and sleeps in short slices, so
+  time-based drag handlers and timers see a gesture. `0` keeps the old
+  as-fast-as-possible behaviour.
+
+### Fixed
+
+- `qt_act` on a pure QML (`QQuickWindow`) target rejected `press`, `release`,
+  `drag`, `hover` and `scroll`: virtual items allowed only click/dblclick/
+  context_menu/key/type and window targets only click/dblclick/key plus the
+  window actions, so a self-drawn scrollbar thumb, slider or map could not be
+  dragged at all. QML items and QML windows now implement the full mouse
+  surface: `press`/`release` keep the held-button state across calls and report
+  `held_buttons`; `drag` interpolates a 10-step press/move/release with the
+  held mask set, resolving `to` as an element-relative point or a locator;
+  `hover` drives the QQuickWindow hover family and finishes with
+  `QEvent::Leave`; `scroll` dispatches a wheel event at the target point; and
+  `context_menu` sends a right-button click. Window mouse actions no longer
+  require `position` (it defaults to the window centre). Covered by
+  `scripts/qml_window_test.py`, which now drags a QML `drag.target` thumb,
+  presses/releases a MouseArea, and exercises hover, wheel, context menu and
+  the same actions through a window target, plus
+  `scripts/widget_mouse_test.py` for the QWidget side (press/release, drag,
+  hover, wheel and context-menu position).
+- `position` was silently ignored on QML virtual items: every event landed at
+  the item centre and still returned `ok`, so a verification could pass against
+  the wrong control. It is now honoured (element-relative) for click/dblclick/
+  press/release/drag/hover/scroll/context_menu on QML items, and for
+  `scroll`/`hover` on QWidget targets too (those two used the widget centre).
+- `context_menu` on a QML item silently sent a left-button click: the flag was
+  read but never used on the QML branch. It is now a right-button click
+  (`context_menu=true` on a click appends one), the held-buttons mask is
+  carried into that click when a button is already down, and QML mouse actions
+  report `mouse`/`held_buttons` like the widget path.
+- A drag `to` locator that is ambiguous or resolves only to hidden items now
+  reports `E_AMBIGUOUS` (with the candidate list) or `E_HIDDEN` instead of a
+  generic `E_NOT_FOUND`, matching how a QML target is resolved. The shared
+  error mapping replaced five hand-written copies.
+- Widget-backed virtual items (tabs, cells, menu entries) reject `position`
+  and `key`/`type` instead of silently clicking the item: the old whitelist
+  message promised actions those items never implemented.
+- The tool description, README and design doc listed every action for every
+  target kind; they now state the per-target capability matrix and the QML
+  smoothed-drag threshold lag.
+
 ## [0.10.2] — 2026-12-01
 
 ### Fixed
